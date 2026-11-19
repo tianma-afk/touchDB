@@ -1,0 +1,17 @@
+[project]
+name = "touchdb"
+version = "0.1.0"
+description = "A small educational database engine"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = ["sqlglot==28.0.0"]
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project.scripts]
+touchdb = "touchdb.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
