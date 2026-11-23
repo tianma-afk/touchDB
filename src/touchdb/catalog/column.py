@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from .data_type import DataType, Value
+from .data_type import DataType, Value, Row
 
 from touchdb.errors import DatabaseError
 from typing import ClassVar
