@@ -104,7 +104,7 @@ class TestDatabaseMVP(unittest.TestCase):
 
             # 未支持语句拦截
             with self.assertRaises(DatabaseError):
-                db.execute("UPDATE items SET Label = 'x';")
+                db.execute("ALTER TABLE items ADD COLUMN extra INTEGER;")
 
             # 大小写不区分，但输出列名保持建表时的规范名称
             db.execute("INSERT INTO ITEMS (id, label, price, active) VALUES (10, 'pen', 3.5, TRUE);")

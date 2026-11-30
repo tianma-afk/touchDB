@@ -55,8 +55,25 @@ class BoundSelect:
     where: exp.Expression | None
 
 
+@dataclass(frozen=True)
+class BoundUpdate:
+    """绑定并校验完成后的单表 UPDATE 执行计划。"""
+
+    table_name: str
+    assignments: list[tuple[int, exp.Expression]]
+    where: exp.Expression | None
+
+
+@dataclass(frozen=True)
+class BoundDelete:
+    """绑定并校验完成后的单表 DELETE 执行计划。"""
+
+    table_name: str
+    where: exp.Expression | None
+
+
 def _extract_table_node(statement: exp.Expression) -> exp.Table:
-    """从建表、删表、查看结构、插入或查询语句中提取并校验目标表节点。"""
+    """从建表、删表、查看结构、插入、更新、删除或查询语句中提取并校验目标表节点。"""
     if isinstance(statement, exp.Create):
         schema = statement.this
         if not isinstance(schema, exp.Schema) or not isinstance(schema.this, exp.Table):
@@ -74,6 +91,10 @@ def _extract_table_node(statement: exp.Expression) -> exp.Table:
             table = target.this
         else:
             raise DatabaseError("必须提供有效的插入目标表名")
+    elif isinstance(statement, (exp.Update, exp.Delete)):
+        if not isinstance(statement.this, exp.Table):
+            raise DatabaseError("必须提供有效的目标表名")
+        table = statement.this
     elif isinstance(statement, exp.Select):
         from_clause = statement.args.get("from_")
         if not isinstance(from_clause, exp.From):
@@ -92,7 +113,7 @@ def _extract_table_node(statement: exp.Expression) -> exp.Table:
 
 
 def extract_table_name(statement: exp.Expression) -> str:
-    """从建表、插入或查询语句中提取目标表名。"""
+    """从支持表操作的 SQL 语句中提取目标表名。"""
     return _extract_table_node(statement).name
 
 
@@ -144,6 +165,27 @@ def _resolve_column(node: exp.Column, schema: TableSchema) -> tuple[int, str]:
         )
     index = schema.column_index(node.name)
     return index, schema.columns[index].name
+
+
+def _validate_expression_columns(expr: exp.Expression, schema: TableSchema) -> None:
+    """校验表达式中引用的全部列均属于当前表且存在。"""
+    for column_node in expr.find_all(exp.Column):
+        _resolve_column(column_node, schema)
+
+
+def _bind_where(statement: exp.Expression, schema: TableSchema) -> exp.Expression | None:
+    """提取并校验可选的 WHERE 子句及其列引用。"""
+    where_clause = statement.args.get("where")
+    if where_clause is None:
+        return None
+    if not isinstance(where_clause, exp.Where):
+        raise DatabaseError(f"无效的 WHERE 子句: {where_clause}")
+    check_arguments(where_clause, {"this"})
+    where_expr = where_clause.this
+    if where_expr is None:
+        raise DatabaseError("WHERE 子句不能为空")
+    _validate_expression_columns(where_expr, schema)
+    return where_expr
 
 
 def bind_create_table(statement: exp.Create) -> tuple[TableSchema, bool]:
@@ -341,21 +383,12 @@ def bind_select(statement: exp.Select, schema: TableSchema) -> BoundSelect:
             else:
                 output_name = target_expr.sql(dialect="sqlite")
 
-        for column_node in target_expr.find_all(exp.Column):
-            _resolve_column(column_node, schema)
+        _validate_expression_columns(target_expr, schema)
 
         expressions.append(target_expr)
         column_names.append(output_name)
 
-    where_clause = statement.args.get("where")
-    where_expr: exp.Expression | None = None
-    if where_clause is not None:
-        if not isinstance(where_clause, exp.Where):
-            raise DatabaseError(f"无效的 WHERE 子句: {where_clause}")
-        check_arguments(where_clause, {"this"})
-        where_expr = where_clause.this
-        for column_node in where_expr.find_all(exp.Column):
-            _resolve_column(column_node, schema)
+    where_expr = _bind_where(statement, schema)
 
     return BoundSelect(
         table_name=schema.name,
@@ -363,3 +396,53 @@ def bind_select(statement: exp.Select, schema: TableSchema) -> BoundSelect:
         column_names=tuple(column_names),
         where=where_expr,
     )
+
+
+def bind_update(statement: exp.Update, schema: TableSchema) -> BoundUpdate:
+    """校验并绑定单表 UPDATE 语句，检查赋值目标列、右值列引用与可选 WHERE 条件。"""
+    check_arguments(statement, {"this", "expressions", "where"})
+    table = _extract_table_node(statement)
+    if table.name.lower() != schema.name.lower():
+        raise DatabaseError(
+            f"UPDATE 目标表 '{table.name}' 与表结构 '{schema.name}' 不匹配"
+        )
+
+    if not statement.expressions:
+        raise DatabaseError("UPDATE 语句必须指定至少一个 SET 赋值")
+
+    assignments: list[tuple[int, exp.Expression]] = []
+    seen_indices: set[int] = set()
+    for assign_node in statement.expressions:
+        if not isinstance(assign_node, exp.EQ):
+            raise DatabaseError(f"无效的 UPDATE 赋值表达式: {assign_node}")
+        check_arguments(assign_node, {"this", "expression"})
+        target_node = assign_node.this
+        if not isinstance(target_node, exp.Column):
+            raise DatabaseError(f"UPDATE 赋值目标必须是列名: {target_node}")
+
+        col_index, col_name = _resolve_column(target_node, schema)
+        if col_index in seen_indices:
+            raise DatabaseError(f"UPDATE 中存在重复的赋值列: '{col_name}'")
+        seen_indices.add(col_index)
+
+        value_expr = assign_node.expression
+        if value_expr is None:
+            raise DatabaseError(f"UPDATE 赋值表达式缺少右值: {assign_node}")
+        _validate_expression_columns(value_expr, schema)
+        assignments.append((col_index, value_expr))
+
+    where_expr = _bind_where(statement, schema)
+    return BoundUpdate(table_name=schema.name, assignments=assignments, where=where_expr)
+
+
+def bind_delete(statement: exp.Delete, schema: TableSchema) -> BoundDelete:
+    """校验并绑定单表 DELETE 语句，支持全表删除或带 WHERE 条件删除。"""
+    check_arguments(statement, {"this", "where"})
+    table = _extract_table_node(statement)
+    if table.name.lower() != schema.name.lower():
+        raise DatabaseError(
+            f"DELETE 目标表 '{table.name}' 与表结构 '{schema.name}' 不匹配"
+        )
+
+    where_expr = _bind_where(statement, schema)
+    return BoundDelete(table_name=schema.name, where=where_expr)

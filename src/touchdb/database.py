@@ -9,18 +9,20 @@ from sqlglot import exp
 from touchdb.catalog import Row
 from touchdb.errors import DatabaseError
 from touchdb.execution import Filter, Project, Scan
-from touchdb.execution.expressions import compile_expression
+from touchdb.execution.expressions import compile_expression, truth
 from touchdb.parser import parse_sql
 from touchdb.planner import (
     bind_create_table,
+    bind_delete,
     bind_describe,
     bind_drop_table,
     bind_insert,
     bind_select,
     bind_show_tables,
+    bind_update,
     extract_table_name,
 )
-from touchdb.storage import TableStorage
+from touchdb.storage import TableData, TableStorage
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,10 @@ class Database:
             return self._execute_insert(statement)
         if isinstance(statement, exp.Select):
             return self._execute_select(statement)
+        if isinstance(statement, exp.Update):
+            return self._execute_update(statement)
+        if isinstance(statement, exp.Delete):
+            return self._execute_delete(statement)
 
         raise DatabaseError(f"不支持的 SQL 语句类型: {type(statement).__name__}")
 
@@ -134,6 +140,90 @@ class Database:
         rows = list(projected)
 
         return QueryResult(columns=bound.column_names, rows=rows)
+
+    def _execute_update(self, statement: exp.Update) -> QueryResult:
+        table_name = extract_table_name(statement)
+        table_data = self.storage.get_table(table_name)
+        schema = table_data.schema
+        bound = bind_update(statement, schema)
+
+        assignment_evaluators = [
+            (col_index, compile_expression(expr, schema))
+            for col_index, expr in bound.assignments
+        ]
+        predicate = (
+            compile_expression(bound.where, schema)
+            if bound.where is not None
+            else None
+        )
+
+        # 先在临时列表中完成全部命中行的计算与约束校验，任何异常都不修改原行与磁盘文件
+        new_rows: list[Row] = []
+        updated_count = 0
+        for row in table_data.rows:
+            if predicate is not None and truth(predicate(row)) is not True:
+                new_rows.append(row)
+                continue
+
+            updated_values = list(row)
+            for col_index, evaluator in assignment_evaluators:
+                new_val = evaluator(row)
+                schema.columns[col_index].validate(new_val)
+                updated_values[col_index] = new_val
+            new_rows.append(tuple(updated_values))
+            updated_count += 1
+
+        if updated_count > 0:
+            self._replace_rows_and_save(table_data, new_rows)
+
+        return QueryResult(
+            message=f"Updated {updated_count} row(s) in '{bound.table_name}'.",
+            affected_rows=updated_count,
+        )
+
+    def _execute_delete(self, statement: exp.Delete) -> QueryResult:
+        table_name = extract_table_name(statement)
+        table_data = self.storage.get_table(table_name)
+        schema = table_data.schema
+        bound = bind_delete(statement, schema)
+
+        predicate = (
+            compile_expression(bound.where, schema)
+            if bound.where is not None
+            else None
+        )
+
+        if predicate is None:
+            kept_rows: list[Row] = []
+            deleted_count = len(table_data.rows)
+        else:
+            kept_rows = []
+            deleted_count = 0
+            for row in table_data.rows:
+                if truth(predicate(row)) is True:
+                    deleted_count += 1
+                else:
+                    kept_rows.append(row)
+
+        if deleted_count > 0:
+            self._replace_rows_and_save(table_data, kept_rows)
+
+        return QueryResult(
+            message=f"Deleted {deleted_count} row(s) from '{bound.table_name}'.",
+            affected_rows=deleted_count,
+        )
+
+    def _replace_rows_and_save(
+        self, table_data: TableData, new_rows: list[Row]
+    ) -> None:
+        """原子替换内存行并持久化；若写盘失败则回滚原内存行。"""
+        previous_rows = list(table_data.rows)
+        table_data.rows[:] = new_rows
+        try:
+            self.storage.save_table(table_data)
+        except Exception:
+            table_data.rows[:] = previous_rows
+            raise
 
     def close(self) -> None:
         """关闭数据库实例并释放资源（预留生命周期钩子）。"""

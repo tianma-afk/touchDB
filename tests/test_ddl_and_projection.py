@@ -215,10 +215,10 @@ class TestDDLAndProjection(unittest.TestCase):
                     ],
                 )
 
-                # 空表上遇到尚不支持的算术/聚合表达式也应立即报错
+                # 空表上遇到尚不支持的函数/聚合表达式也应立即报错
                 db.execute("CREATE TABLE empty_tbl (val INTEGER);")
                 for bad_select in [
-                    "SELECT val + 1 FROM empty_tbl;",
+                    "SELECT ABS(val) FROM empty_tbl;",
                     "SELECT COUNT(*) FROM Students;",
                     "SELECT * AS all_cols FROM Students;",
                     'SELECT Id AS "" FROM Students;',
