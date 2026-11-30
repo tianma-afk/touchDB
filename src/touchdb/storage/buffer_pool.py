@@ -201,6 +201,17 @@ class BufferPoolManager:
                 flushed += 1
         return flushed
 
+    def dirty_page_ids(self) -> list[int]:
+        """按页号升序返回缓冲池中所有脏页的页号，仍被 pin 的脏页也包含在内。"""
+        self._ensure_open()
+        return sorted(page_id for page_id, frame in self._frames.items() if frame.is_dirty)
+
+    def discard_all_pages(self) -> None:
+        """丢弃全部缓存页且不写回，供回滚使用；被 pin 的页也强制丢弃。"""
+        self._ensure_open()
+        self._frames.clear()
+        self._evictable.clear()
+
     def delete_page(self, page_id: int) -> None:
         """删除并回收指定页；若该页仍在缓冲池中被 pin，则拒绝删除。"""
         self._ensure_open()

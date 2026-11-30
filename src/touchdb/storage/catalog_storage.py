@@ -5,6 +5,9 @@
   写入时采用 `.tmp` 临时文件 + `replace()` 原子替换。
 - 每张表的数据独立存储在 `data_dir / f"{schema.name}.tdb"` 分页堆文件中，
   由各自的 `TableHeap` 与定容 `BufferPoolManager` 管理。
+- 事务：`begin_transaction` / `commit_transaction` / `rollback_transaction` 借助回滚日志
+  （见 journal.py）保证数据页的原子提交与回滚；启动时若发现遗留的日志，说明上次崩溃时
+  有事务没有提交，先按日志还原数据文件，再打开各表。事务内不允许建表和删表。
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from typing import Any
 
 from touchdb.catalog import Column, DataType, TableSchema
 from touchdb.errors import DatabaseError
+from touchdb.storage.journal import UndoJournal, restore_from_journal
 from touchdb.storage.table_heap import TableHeap
 
 
@@ -31,25 +35,45 @@ class TableEntry:
 class CatalogStorage:
     """统一管理 `catalog.json` 元数据目录与各表对应的 `TableHeap` 实例。"""
 
-    def __init__(self, data_dir: Path | str = "data", pool_size: int = 64) -> None:
+    def __init__(
+        self, data_dir: Path | str = "data", pool_size: int = 64, durable: bool = True
+    ) -> None:
         if isinstance(pool_size, bool) or not isinstance(pool_size, int) or pool_size < 1:
             raise DatabaseError(
                 f"pool_size must be an integer >= 1, got {pool_size!r}"
             )
+        if not isinstance(durable, bool):
+            raise DatabaseError(f"durable must be a boolean, got {durable!r}")
 
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.pool_size = pool_size
+        self.durable = durable
         self.catalog_path = self.data_dir / "catalog.json"
+        self.recovered_pages = 0
+        self._journal = UndoJournal(self.data_dir, durable=durable)
         self._tables: dict[str, TableEntry] = {}
         self._closed = False
 
+        # 崩溃恢复必须在打开各表堆之前做，否则会读到事务写了一半的数据文件
+        self._recover_unfinished_transaction()
         if self.catalog_path.exists():
             self._load_catalog()
 
     def _ensure_open(self) -> None:
         if self._closed:
             raise DatabaseError("CatalogStorage is already closed")
+
+    def _ensure_in_transaction(self) -> None:
+        if not self.in_transaction:
+            raise DatabaseError("No active transaction")
+
+    def _recover_unfinished_transaction(self) -> None:
+        """启动时若遗留着日志，说明上次有事务没提交就崩溃了：按日志还原数据文件后删掉日志。"""
+        if not self._journal.journal_path.exists():
+            return
+        self.recovered_pages = restore_from_journal(self.data_dir, durable=self.durable)
+        self._journal.finish()
 
     def _table_file_path(self, table_name: str) -> Path:
         return self.data_dir / f"{table_name}.tdb"
@@ -139,6 +163,7 @@ class CatalogStorage:
                     file_path=self._table_file_path(schema.name),
                     first_page_id=first_page_id,
                     pool_size=self.pool_size,
+                    journal=self._journal,
                 )
                 self._tables[key] = TableEntry(
                     schema=schema,
@@ -205,6 +230,8 @@ class CatalogStorage:
     def create_table(self, schema: TableSchema) -> TableEntry:
         """创建新表对应的 `.tdb` 堆文件并持久化目录条目。"""
         self._ensure_open()
+        if self.in_transaction:
+            raise DatabaseError("Cannot create a table inside a transaction")
         key = schema.name.lower()
         if key in self._tables:
             raise DatabaseError(f"Table '{key}' already exists")
@@ -215,6 +242,7 @@ class CatalogStorage:
             schema=schema,
             file_path=table_path,
             pool_size=self.pool_size,
+            journal=self._journal,
         )
         entry = TableEntry(
             schema=schema,
@@ -233,6 +261,8 @@ class CatalogStorage:
     def drop_table(self, table_name: str, if_exists: bool = False) -> bool:
         """删除指定表：移除目录项、原子更新 `catalog.json` 并删除 `.tdb` 文件。"""
         self._ensure_open()
+        if self.in_transaction:
+            raise DatabaseError("Cannot drop a table inside a transaction")
         key = table_name.lower()
         entry = self._tables.get(key)
         if entry is None:
@@ -256,12 +286,88 @@ class CatalogStorage:
         for entry in self._tables.values():
             entry.heap.flush()
 
+    @property
+    def in_transaction(self) -> bool:
+        """当前是否有进行中的事务。"""
+        return self._journal.is_active
+
+    def begin_transaction(self) -> None:
+        """开始事务：先把已有改动刷盘，再创建回滚日志。"""
+        self._ensure_open()
+        if self.in_transaction:
+            raise DatabaseError("A transaction is already active")
+
+        # 回滚会丢弃缓冲池里的缓存页、以数据文件为准，所以开始前的改动必须先落到数据文件里
+        self.flush()
+        self._journal.begin()
+
+    def commit_transaction(self) -> None:
+        """提交事务：先备份旧镜像并落盘，再写数据页，最后删除日志；写盘出错时自动回滚。"""
+        self._ensure_open()
+        self._ensure_in_transaction()
+        try:
+            self._write_transaction_pages()
+        except Exception as commit_error:
+            try:
+                self.rollback_transaction()
+            except Exception as rollback_error:
+                raise DatabaseError(
+                    f"Commit failed ({commit_error}) and rollback also failed ({rollback_error}); "
+                    "the journal is kept and will be used for recovery on the next startup"
+                ) from commit_error
+            raise DatabaseError(
+                f"Commit failed and the transaction was rolled back: {commit_error}"
+            ) from commit_error
+        self._finish_transaction()
+
+    def rollback_transaction(self) -> None:
+        """回滚事务：丢弃缓存页，按日志还原数据文件，各表重新加载后删除日志。"""
+        self._ensure_open()
+        self._ensure_in_transaction()
+        heaps = [entry.heap for entry in self._tables.values()]
+        # 先丢弃缓存页：此后即使某一步失败，事务里改过的页也不会再被写回数据文件
+        for heap in heaps:
+            heap.buffer_pool.discard_all_pages()
+        # 还原时是另开句柄读日志文件，要先把日志缓冲区里的记录刷出去
+        self._journal.make_durable()
+        restore_from_journal(self.data_dir, durable=self.durable)
+        for heap in heaps:
+            heap.reload()
+        self._finish_transaction()
+
+    def _write_transaction_pages(self) -> None:
+        """提交的写盘部分：旧镜像先批量备份并落盘一次，再写出脏页并 fsync 各数据文件。"""
+        heaps = [entry.heap for entry in self._tables.values()]
+        for heap in heaps:
+            heap.journal_dirty_pages()
+        self._journal.make_durable()
+        for heap in heaps:
+            heap.flush()
+        if self.durable:
+            for heap in heaps:
+                heap.disk_manager.sync()
+
+    def _finish_transaction(self) -> None:
+        """删除日志文件（提交点或回滚收尾）；删不掉时关闭存储，避免日志与数据文件对不上。"""
+        try:
+            self._journal.finish()
+        except DatabaseError:
+            # 日志留在磁盘上时继续使用，下次启动的恢复会把之后的改动一起回滚掉，所以不再允许使用
+            self.close()
+            raise
+
     def close(self) -> None:
-        """幂等关闭所有已打开的 `TableHeap` 并释放底层文件句柄。"""
+        """幂等关闭所有已打开的 `TableHeap` 并释放底层文件句柄；还没结束的事务先回滚。"""
         if self._closed:
             return
 
         first_error: Exception | None = None
+        # 未提交的事务不能被关闭时的刷盘悄悄写进数据文件，所以先回滚
+        if self.in_transaction:
+            try:
+                self.rollback_transaction()
+            except Exception as error:
+                first_error = error
         try:
             for entry in self._tables.values():
                 try:
@@ -272,6 +378,7 @@ class CatalogStorage:
         finally:
             self._tables.clear()
             self._closed = True
+            self._journal.close()
 
         if first_error is not None:
             raise first_error

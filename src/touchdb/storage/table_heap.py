@@ -16,6 +16,7 @@ from touchdb.catalog import Row, TableSchema
 from touchdb.errors import DatabaseError
 from touchdb.storage.buffer_pool import BufferPoolManager
 from touchdb.storage.disk_manager import DiskManager
+from touchdb.storage.journal import UndoJournal
 from touchdb.storage.row_codec import decode_row, encode_row
 from touchdb.storage.slotted_page import INVALID_PAGE_ID, MAX_RECORD_SIZE, SlottedPage
 
@@ -67,9 +68,12 @@ class TableHeap:
         schema: TableSchema,
         file_path: Path | str,
         pool_size: int = 64,
+        journal: UndoJournal | None = None,
     ) -> TableHeap:
-        """创建新的 `.tdb` 表堆文件，分配并刷盘首页后返回 `TableHeap`。"""
+        """创建新的 `.tdb` 表堆文件，分配并刷盘首页后返回 `TableHeap`；可选挂上回滚日志。"""
         disk_manager = DiskManager(file_path)
+        if journal is not None:
+            disk_manager.attach_journal(journal)
         buffer_pool: BufferPoolManager | None = None
         try:
             buffer_pool = BufferPoolManager(disk_manager, pool_size=pool_size)
@@ -98,13 +102,16 @@ class TableHeap:
         file_path: Path | str,
         first_page_id: int = 0,
         pool_size: int = 64,
+        journal: UndoJournal | None = None,
     ) -> TableHeap:
-        """打开已有 `.tdb` 表堆文件并定位链表尾页。"""
+        """打开已有 `.tdb` 表堆文件并定位链表尾页；可选挂上回滚日志。"""
         path = Path(file_path)
         if not path.exists():
             raise DatabaseError(f"Table heap file does not exist: '{path}'")
 
         disk_manager = DiskManager(path)
+        if journal is not None:
+            disk_manager.attach_journal(journal)
         buffer_pool: BufferPoolManager | None = None
         try:
             buffer_pool = BufferPoolManager(disk_manager, pool_size=pool_size)
@@ -291,9 +298,23 @@ class TableHeap:
         }
 
     def flush(self) -> None:
-        """将缓冲池中的所有脏页刷写至磁盘。"""
+        """将缓冲池中的所有脏页刷写至磁盘；事务进行中先批量备份旧镜像，日志只需落盘一次。"""
         self._ensure_open()
+        self.journal_dirty_pages()
         self.buffer_pool.flush_all_pages()
+
+    def journal_dirty_pages(self) -> None:
+        """事务进行中，把缓冲池里所有脏页的旧镜像先备份进日志（只备份不写页）；没有事务时什么都不做。"""
+        self._ensure_open()
+        for page_id in self.buffer_pool.dirty_page_ids():
+            self.disk_manager.journal_page(page_id)
+
+    def reload(self) -> None:
+        """回滚还原数据文件之后调用：丢弃缓冲池缓存，重新读取磁盘状态并重新定位尾页。"""
+        self._ensure_open()
+        self.buffer_pool.discard_all_pages()
+        self.disk_manager.reload()
+        self._tail_page_id = self._find_tail_page_id()
 
     def close(self) -> None:
         """幂等刷盘并关闭缓冲池与底层 `.tdb` 文件句柄。"""
