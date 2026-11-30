@@ -76,6 +76,7 @@ class TableStorage:
             "rows": table_data.rows
         }
         # 写入临时文件，重命名替换
+        # 目的是避免在写入过程中出现异常导致数据文件损坏
         temp_file = table_file.with_suffix(".tmp")
         with temp_file.open("w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=4)
