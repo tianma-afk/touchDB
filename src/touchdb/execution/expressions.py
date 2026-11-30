@@ -2,14 +2,21 @@ from collections.abc import Callable
 from functools import lru_cache
 import operator
 import re
-from typing import Any
+from typing import Any, Protocol
 from sqlglot import exp
 
-from touchdb.catalog import Row, TableSchema, Value
+from touchdb.catalog import Row, Value
 from touchdb.errors import DatabaseError
 from touchdb.parser import check_arguments
 
 type Evaluator = Callable[[Row], Value]
+
+
+class ColumnResolver(Protocol):
+    """能把列引用解析成行内下标的对象，TableSchema（单表）和 Scope（多表）都满足。"""
+
+    def resolve_column(self, table_name: str | None, column_name: str) -> int: ...
+
 
 _COMPARATORS: dict[type[exp.Expression], Callable[[Any, Any], bool]] = {
     exp.EQ: operator.eq,
@@ -135,15 +142,15 @@ def _compile_like_regex(pattern: str, escape_char: str | None) -> re.Pattern[str
 
 def _compile_like(
     like_node: exp.Like,
-    schema: TableSchema,
+    resolver: ColumnResolver,
     escape_node: exp.Expression | None = None,
 ) -> Evaluator:
     """编译 LIKE（可选带 ESCAPE）求值器。"""
     check_arguments(like_node, {"this", "expression"})
-    text_eval = compile_expression(like_node.this, schema)
-    pattern_eval = compile_expression(like_node.expression, schema)
+    text_eval = compile_expression(like_node.this, resolver)
+    pattern_eval = compile_expression(like_node.expression, resolver)
     escape_eval = (
-        compile_expression(escape_node, schema) if escape_node is not None else None
+        compile_expression(escape_node, resolver) if escape_node is not None else None
     )
 
     def eval_like(row: Row) -> Value:
@@ -169,8 +176,8 @@ def _compile_like(
     return eval_like
 
 
-def compile_expression(node: exp.Expression, schema: TableSchema) -> Evaluator:
-    """将 SQLGlot 语法树节点编译为针对指定表结构执行的 Evaluator 函数。"""
+def compile_expression(node: exp.Expression, resolver: ColumnResolver) -> Evaluator:
+    """将 SQLGlot 语法树节点编译为 Evaluator 函数，列引用交给 resolver 解析成行内下标。"""
 
     # 1. 常量字面量
     if isinstance(node, exp.Literal):
@@ -195,7 +202,7 @@ def compile_expression(node: exp.Expression, schema: TableSchema) -> Evaluator:
 
     # 2. 负数运算（例如 -10, -3.14）
     if isinstance(node, exp.Neg):
-        inner = compile_expression(node.this, schema)
+        inner = compile_expression(node.this, resolver)
 
         def eval_neg(row: Row) -> Value:
             val = inner(row)
@@ -207,22 +214,20 @@ def compile_expression(node: exp.Expression, schema: TableSchema) -> Evaluator:
 
         return eval_neg
 
-    # 3. 列引用（通过表结构不区分大小写匹配列下标）
+    # 3. 列引用（由 resolver 解析成行内下标，表名与列名都不区分大小写）
     if isinstance(node, exp.Column):
         if node.args.get("db") or node.args.get("catalog"):
             raise DatabaseError(f"不支持带数据库前缀的列引用: {node}")
-        if node.table and node.table.lower() != schema.name.lower():
-            raise DatabaseError(f"未知的表名引用: '{node.table}'")
-        col_index = schema.column_index(node.name)
+        col_index = resolver.resolve_column(node.table, node.name)
         return lambda row: row[col_index]
 
     # 4. 括号节点
     if isinstance(node, exp.Paren):
-        return compile_expression(node.this, schema)
+        return compile_expression(node.this, resolver)
 
     # 5. 逻辑取反 NOT（三值逻辑）
     if isinstance(node, exp.Not):
-        inner = compile_expression(node.this, schema)
+        inner = compile_expression(node.this, resolver)
 
         def eval_not(row: Row) -> Value:
             val = truth(inner(row))
@@ -234,8 +239,8 @@ def compile_expression(node: exp.Expression, schema: TableSchema) -> Evaluator:
 
     # 6. 逻辑与 AND（根据 SQL 三值逻辑真值表）
     if isinstance(node, exp.And):
-        left = compile_expression(node.this, schema)
-        right = compile_expression(node.expression, schema)
+        left = compile_expression(node.this, resolver)
+        right = compile_expression(node.expression, resolver)
 
         def eval_and(row: Row) -> Value:
             left_val = truth(left(row))
@@ -246,8 +251,8 @@ def compile_expression(node: exp.Expression, schema: TableSchema) -> Evaluator:
 
     # 7. 逻辑或 OR（根据 SQL 三值逻辑真值表）
     if isinstance(node, exp.Or):
-        left = compile_expression(node.this, schema)
-        right = compile_expression(node.expression, schema)
+        left = compile_expression(node.this, resolver)
+        right = compile_expression(node.expression, resolver)
 
         def eval_or(row: Row) -> Value:
             left_val = truth(left(row))
@@ -260,7 +265,7 @@ def compile_expression(node: exp.Expression, schema: TableSchema) -> Evaluator:
     if isinstance(node, exp.Is):
         if not isinstance(node.expression, exp.Null):
             raise DatabaseError(f"不支持的 IS 表达式: {node}")
-        inner = compile_expression(node.this, schema)
+        inner = compile_expression(node.this, resolver)
         is_not = bool(node.args.get("is_not"))
 
         def eval_is_null(row: Row) -> Value:
@@ -277,8 +282,8 @@ def compile_expression(node: exp.Expression, schema: TableSchema) -> Evaluator:
             check_arguments(node, {"this", "expression", "typed", "safe"})
         else:
             check_arguments(node, {"this", "expression"})
-        left = compile_expression(node.this, schema)
-        right = compile_expression(node.expression, schema)
+        left = compile_expression(node.this, resolver)
+        right = compile_expression(node.expression, resolver)
 
         def eval_arithmetic(row: Row) -> Value:
             left_val = left(row)
@@ -306,17 +311,17 @@ def compile_expression(node: exp.Expression, schema: TableSchema) -> Evaluator:
         check_arguments(node, {"this", "expression"})
         if not isinstance(node.this, exp.Like):
             raise DatabaseError(f"不支持的 ESCAPE 表达式: {node}")
-        return _compile_like(node.this, schema, node.expression)
+        return _compile_like(node.this, resolver, node.expression)
 
     if isinstance(node, exp.Like):
-        return _compile_like(node, schema)
+        return _compile_like(node, resolver)
 
     # 11. 集合成员判断 IN（NOT IN 由外层 Not 取反，自动延续三值逻辑）
     if isinstance(node, exp.In):
         check_arguments(node, {"this", "expressions"})
-        left = compile_expression(node.this, schema)
+        left = compile_expression(node.this, resolver)
         item_evaluators = tuple(
-            compile_expression(item, schema) for item in (node.expressions or ())
+            compile_expression(item, resolver) for item in (node.expressions or ())
         )
 
         def eval_in(row: Row) -> Value:
@@ -351,9 +356,9 @@ def compile_expression(node: exp.Expression, schema: TableSchema) -> Evaluator:
         if low_node is None or high_node is None:
             raise DatabaseError(f"无效的 BETWEEN 表达式: {node}")
 
-        target = compile_expression(node.this, schema)
-        low = compile_expression(low_node, schema)
-        high = compile_expression(high_node, schema)
+        target = compile_expression(node.this, resolver)
+        low = compile_expression(low_node, resolver)
+        high = compile_expression(high_node, resolver)
 
         def eval_between(row: Row) -> Value:
             target_val = target(row)
@@ -368,8 +373,8 @@ def compile_expression(node: exp.Expression, schema: TableSchema) -> Evaluator:
     # 13. 比较运算（=, !=, <, <=, >, >=）
     comparator = _COMPARATORS.get(type(node))
     if comparator is not None:
-        left = compile_expression(node.this, schema)
-        right = compile_expression(node.expression, schema)
+        left = compile_expression(node.this, resolver)
+        right = compile_expression(node.expression, resolver)
 
         def eval_comparison(row: Row) -> Value:
             return _eval_binary_comparison(comparator, left(row), right(row))
