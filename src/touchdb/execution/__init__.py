@@ -1,6 +1,7 @@
 """基于迭代器的执行算子。"""
 
 from touchdb.execution.aggregate import AggregateSpec, HashAggregate
+from touchdb.execution.join import HashJoin, JoinType, NestedLoopJoin
 from touchdb.execution.operators import (
     Distinct,
     Filter,
@@ -16,7 +17,10 @@ __all__ = [
     "Distinct",
     "Filter",
     "HashAggregate",
+    "HashJoin",
+    "JoinType",
     "Limit",
+    "NestedLoopJoin",
     "Project",
     "Scan",
     "Sort",
