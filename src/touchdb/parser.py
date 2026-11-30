@@ -1,11 +1,16 @@
 """SQLGlot owns SQL tokenization and parsing, not string splitting."""
 
+import logging
+
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 from sqlglot.tokens import Tokenizer, TokenType
 
 from touchdb.errors import DatabaseError
+
+# 屏蔽 SHOW TABLES 等非 SQLite 原生语句回退为 Command 时的告警输出
+logging.getLogger("sqlglot").setLevel(logging.ERROR)
 
 
 def parse_sql(sql: str) -> exp.Expression:

@@ -23,6 +23,21 @@ _TYPE_MAP = {
 
 
 @dataclass(frozen=True)
+class BoundDropTable:
+    """绑定并校验完成后的 DROP TABLE 执行计划。"""
+
+    table_name: str
+    if_exists: bool = False
+
+
+@dataclass(frozen=True)
+class BoundDescribe:
+    """绑定并校验完成后的 DESCRIBE 执行计划。"""
+
+    table_name: str
+
+
+@dataclass(frozen=True)
 class BoundInsert:
     """绑定并校验完成后的 INSERT 执行计划。"""
 
@@ -35,18 +50,22 @@ class BoundSelect:
     """绑定并校验完成后的单表 SELECT 执行计划。"""
 
     table_name: str
-    column_indices: tuple[int, ...]
+    expressions: tuple[exp.Expression, ...]
     column_names: tuple[str, ...]
     where: exp.Expression | None
 
 
 def _extract_table_node(statement: exp.Expression) -> exp.Table:
-    """从 CREATE TABLE / INSERT / SELECT 语句中提取并校验目标表节点。"""
+    """从建表、删表、查看结构、插入或查询语句中提取并校验目标表节点。"""
     if isinstance(statement, exp.Create):
         schema = statement.this
         if not isinstance(schema, exp.Schema) or not isinstance(schema.this, exp.Table):
             raise DatabaseError("必须提供有效的建表目标表名")
         table = schema.this
+    elif isinstance(statement, (exp.Drop, exp.Describe)):
+        if not isinstance(statement.this, exp.Table):
+            raise DatabaseError("必须提供有效的目标表名")
+        table = statement.this
     elif isinstance(statement, exp.Insert):
         target = statement.this
         if isinstance(target, exp.Table):
@@ -127,9 +146,9 @@ def _resolve_column(node: exp.Column, schema: TableSchema) -> tuple[int, str]:
     return index, schema.columns[index].name
 
 
-def bind_create_table(statement: exp.Create) -> TableSchema:
-    """校验并绑定 CREATE TABLE 语句，生成表结构定义。"""
-    check_arguments(statement, {"this", "kind"})
+def bind_create_table(statement: exp.Create) -> tuple[TableSchema, bool]:
+    """校验并绑定 CREATE TABLE 语句，返回表结构定义与是否启用 IF NOT EXISTS。"""
+    check_arguments(statement, {"this", "kind", "exists"})
     if statement.args.get("kind") != "TABLE":
         raise DatabaseError("Only CREATE TABLE is supported")
 
@@ -142,6 +161,8 @@ def bind_create_table(statement: exp.Create) -> TableSchema:
     if not isinstance(table, exp.Table):
         raise DatabaseError("Invalid table name")
     check_arguments(table, {"this"})
+    if not table.name:
+        raise DatabaseError("表名不能为空")
 
     columns: list[Column] = []
     for definition in schema.expressions:
@@ -176,7 +197,51 @@ def bind_create_table(statement: exp.Create) -> TableSchema:
             Column(name=name, data_type=data_type, nullable=nullable)
         )
 
-    return TableSchema(name=table.name, columns=tuple(columns))
+    if_not_exists = bool(statement.args.get("exists"))
+    return TableSchema(name=table.name, columns=tuple(columns)), if_not_exists
+
+
+def bind_drop_table(statement: exp.Drop) -> BoundDropTable:
+    """校验并绑定 DROP TABLE [IF EXISTS] 语句。"""
+    check_arguments(statement, {"this", "kind", "exists"})
+    if statement.args.get("kind") != "TABLE":
+        raise DatabaseError("Only DROP TABLE is supported")
+
+    table = _extract_table_node(statement)
+    if_exists = bool(statement.args.get("exists"))
+    return BoundDropTable(table_name=table.name, if_exists=if_exists)
+
+
+def bind_describe(statement: exp.Describe) -> BoundDescribe:
+    """校验并绑定 DESCRIBE / DESC <table> 语句。"""
+    check_arguments(statement, {"this"})
+    table = _extract_table_node(statement)
+    return BoundDescribe(table_name=table.name)
+
+
+def bind_show_tables(statement: exp.Expression) -> None:
+    """校验 SHOW TABLES 语句（兼容 SQLGlot 的 Command 与 Show 节点）。"""
+    if isinstance(statement, exp.Show):
+        check_arguments(statement, {"this"})
+        if isinstance(statement.this, str) and statement.this.strip().upper() == "TABLES":
+            return
+        raise DatabaseError(f"不支持的 SHOW 语句: {statement}")
+
+    if isinstance(statement, exp.Command):
+        check_arguments(statement, {"this", "expression"})
+        command_name = statement.this
+        target = statement.expression
+        if (
+            isinstance(command_name, str)
+            and command_name.strip().upper() == "SHOW"
+            and isinstance(target, exp.Literal)
+            and target.is_string
+            and target.this.strip().upper() == "TABLES"
+        ):
+            return
+        raise DatabaseError(f"不支持的命令: {statement}")
+
+    raise DatabaseError(f"不支持的 SHOW 语句类型: {type(statement).__name__}")
 
 
 def bind_insert(statement: exp.Insert, schema: TableSchema) -> BoundInsert:
@@ -248,22 +313,39 @@ def bind_select(statement: exp.Select, schema: TableSchema) -> BoundSelect:
     if not statement.expressions:
         raise DatabaseError("SELECT 语句必须指定查询列")
 
-    column_indices: list[int] = []
+    expressions: list[exp.Expression] = []
     column_names: list[str] = []
     for expr_node in statement.expressions:
         if isinstance(expr_node, exp.Star):
             check_arguments(expr_node, set())
-            for index, column in enumerate(schema.columns):
-                column_indices.append(index)
+            for column in schema.columns:
+                expressions.append(
+                    exp.Column(this=exp.Identifier(this=column.name, quoted=False))
+                )
                 column_names.append(column.name)
-        elif isinstance(expr_node, exp.Column):
-            col_index, col_name = _resolve_column(expr_node, schema)
-            column_indices.append(col_index)
-            column_names.append(col_name)
+            continue
+
+        if isinstance(expr_node, exp.Alias):
+            check_arguments(expr_node, {"this", "alias"})
+            alias_node = expr_node.args.get("alias")
+            if not isinstance(alias_node, exp.Identifier) or not alias_node.name:
+                raise DatabaseError(f"无效的列别名: {expr_node}")
+            target_expr = expr_node.this
+            if target_expr is None or isinstance(target_expr, (exp.Star, exp.Alias)):
+                raise DatabaseError(f"不支持对该表达式使用别名: {expr_node}")
+            output_name = alias_node.name
         else:
-            raise DatabaseError(
-                f"SELECT 仅支持 * 或列名投影，不支持表达式或别名: {expr_node}"
-            )
+            target_expr = expr_node
+            if isinstance(target_expr, exp.Column):
+                _, output_name = _resolve_column(target_expr, schema)
+            else:
+                output_name = target_expr.sql(dialect="sqlite")
+
+        for column_node in target_expr.find_all(exp.Column):
+            _resolve_column(column_node, schema)
+
+        expressions.append(target_expr)
+        column_names.append(output_name)
 
     where_clause = statement.args.get("where")
     where_expr: exp.Expression | None = None
@@ -277,7 +359,7 @@ def bind_select(statement: exp.Select, schema: TableSchema) -> BoundSelect:
 
     return BoundSelect(
         table_name=schema.name,
-        column_indices=tuple(column_indices),
+        expressions=tuple(expressions),
         column_names=tuple(column_names),
         where=where_expr,
     )

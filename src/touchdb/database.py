@@ -13,8 +13,11 @@ from touchdb.execution.expressions import compile_expression
 from touchdb.parser import parse_sql
 from touchdb.planner import (
     bind_create_table,
+    bind_describe,
+    bind_drop_table,
     bind_insert,
     bind_select,
+    bind_show_tables,
     extract_table_name,
 )
 from touchdb.storage import TableStorage
@@ -42,6 +45,12 @@ class Database:
 
         if isinstance(statement, exp.Create):
             return self._execute_create(statement)
+        if isinstance(statement, exp.Drop):
+            return self._execute_drop(statement)
+        if isinstance(statement, (exp.Show, exp.Command)):
+            return self._execute_show(statement)
+        if isinstance(statement, exp.Describe):
+            return self._execute_describe(statement)
         if isinstance(statement, exp.Insert):
             return self._execute_insert(statement)
         if isinstance(statement, exp.Select):
@@ -50,9 +59,42 @@ class Database:
         raise DatabaseError(f"不支持的 SQL 语句类型: {type(statement).__name__}")
 
     def _execute_create(self, statement: exp.Create) -> QueryResult:
-        schema = bind_create_table(statement)
+        schema, if_not_exists = bind_create_table(statement)
+        if if_not_exists and self.storage.has_table(schema.name):
+            existing = self.storage.get_table(schema.name)
+            return QueryResult(
+                message=f"Table '{existing.schema.name}' already exists; skipped."
+            )
         self.storage.create_table(schema)
         return QueryResult(message=f"Created table '{schema.name}'.")
+
+    def _execute_drop(self, statement: exp.Drop) -> QueryResult:
+        bound = bind_drop_table(statement)
+        dropped = self.storage.drop_table(
+            bound.table_name, if_exists=bound.if_exists
+        )
+        if dropped:
+            return QueryResult(message=f"Dropped table '{bound.table_name}'.")
+        return QueryResult(
+            message=f"Table '{bound.table_name}' does not exist; skipped."
+        )
+
+    def _execute_show(self, statement: exp.Show | exp.Command) -> QueryResult:
+        bind_show_tables(statement)
+        rows: list[Row] = [(name,) for name in self.storage.list_tables()]
+        return QueryResult(columns=("table_name",), rows=rows)
+
+    def _execute_describe(self, statement: exp.Describe) -> QueryResult:
+        bound = bind_describe(statement)
+        table_data = self.storage.get_table(bound.table_name)
+        rows: list[Row] = [
+            (column.name, column.data_type.value, column.nullable)
+            for column in table_data.schema.columns
+        ]
+        return QueryResult(
+            columns=("column", "type", "nullable"),
+            rows=rows,
+        )
 
     def _execute_insert(self, statement: exp.Insert) -> QueryResult:
         table_name = extract_table_name(statement)
@@ -79,11 +121,16 @@ class Database:
         table_data = self.storage.get_table(table_name)
         bound = bind_select(statement, table_data.schema)
 
+        evaluators = tuple(
+            compile_expression(expr, table_data.schema)
+            for expr in bound.expressions
+        )
+
         pipeline: Iterable[Row] = Scan(table_data.rows)
         if bound.where is not None:
             predicate = compile_expression(bound.where, table_data.schema)
             pipeline = Filter(source=pipeline, predicate=predicate)
-        projected = Project(source=pipeline, indices=bound.column_indices)
+        projected = Project(source=pipeline, evaluators=evaluators)
         rows = list(projected)
 
         return QueryResult(columns=bound.column_names, rows=rows)

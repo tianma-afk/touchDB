@@ -33,11 +33,11 @@ class Filter:
 
 @dataclass
 class Project:
-    """列投影算子，按绑定后的列下标顺序提取每行的字段。"""
+    """表达式投影算子，按绑定后的求值器逐列计算每行输出。"""
 
     source: Iterable[Row]
-    indices: tuple[int, ...]
+    evaluators: tuple[Evaluator, ...]
 
     def __iter__(self) -> Iterator[Row]:
         for row in self.source:
-            yield tuple(row[index] for index in self.indices)
+            yield tuple(evaluator(row) for evaluator in self.evaluators)

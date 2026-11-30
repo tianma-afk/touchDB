@@ -45,6 +45,13 @@ class TableStorage:
     def has_table(self, table_name: str) -> bool:
         """检查表是否存在"""
         return table_name.lower() in self.table_map
+
+    def list_tables(self) -> list[str]:
+        """返回已创建表的规范表名列表，按表名稳定排序"""
+        return sorted(
+            (table_data.schema.name for table_data in self.table_map.values()),
+            key=str.lower,
+        )
     
     def get_table(self, table_name: str) -> TableData:
         """获取表的数据"""
@@ -63,6 +70,20 @@ class TableStorage:
         # 将表数据保存到文件
         self.save_table(table_data)
         return table_data
+
+    def drop_table(self, table_name: str, if_exists: bool = False) -> bool:
+        """删除指定表（同时移除内存映射与磁盘数据文件），返回是否实际执行了删除"""
+        key = table_name.lower()
+        table_data = self.table_map.get(key)
+        if table_data is None:
+            if if_exists:
+                return False
+            raise DatabaseError(f"Table '{table_name}' does not exist")
+
+        table_file = self.data_dir / f"{table_data.schema.name}.json"
+        table_file.unlink(missing_ok=True)
+        del self.table_map[key]
+        return True
     
     def save_table(self, table_data: TableData) -> None:
         """将表数据保存到文件"""
