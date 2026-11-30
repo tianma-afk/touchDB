@@ -1,6 +1,5 @@
 """Database engine coordinating parsing, binding, storage, and execution."""
 
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -8,7 +7,6 @@ from sqlglot import exp
 
 from touchdb.catalog import Row
 from touchdb.errors import DatabaseError
-from touchdb.execution import Filter, Project, Scan
 from touchdb.execution.expressions import compile_expression, truth
 from touchdb.parser import parse_sql
 from touchdb.planner import (
@@ -17,9 +15,9 @@ from touchdb.planner import (
     bind_describe,
     bind_drop_table,
     bind_insert,
-    bind_select,
     bind_show_tables,
     bind_update,
+    build_select_plan,
     extract_table_name,
 )
 from touchdb.storage import CatalogStorage, RID, encode_row
@@ -134,23 +132,9 @@ class Database:
         )
 
     def _execute_select(self, statement: exp.Select) -> QueryResult:
-        table_name = extract_table_name(statement)
-        table_entry = self.storage.get_table(table_name)
-        bound = bind_select(statement, table_entry.schema)
-
-        evaluators = tuple(
-            compile_expression(expr, table_entry.schema)
-            for expr in bound.expressions
-        )
-
-        pipeline: Iterable[Row] = Scan(table_entry.heap.iter_rows())
-        if bound.where is not None:
-            predicate = compile_expression(bound.where, table_entry.schema)
-            pipeline = Filter(source=pipeline, predicate=predicate)
-        projected = Project(source=pipeline, evaluators=evaluators)
-        rows = list(projected)
-
-        return QueryResult(columns=bound.column_names, rows=rows)
+        plan = build_select_plan(statement, self.storage)
+        rows = list(plan.root)
+        return QueryResult(columns=plan.column_names, rows=rows)
 
     def _execute_update(self, statement: exp.Update) -> QueryResult:
         table_name = extract_table_name(statement)

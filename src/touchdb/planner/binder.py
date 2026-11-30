@@ -46,16 +46,6 @@ class BoundInsert:
 
 
 @dataclass(frozen=True)
-class BoundSelect:
-    """绑定并校验完成后的单表 SELECT 执行计划。"""
-
-    table_name: str
-    expressions: tuple[exp.Expression, ...]
-    column_names: tuple[str, ...]
-    where: exp.Expression | None
-
-
-@dataclass(frozen=True)
 class BoundUpdate:
     """绑定并校验完成后的单表 UPDATE 执行计划。"""
 
@@ -73,7 +63,7 @@ class BoundDelete:
 
 
 def _extract_table_node(statement: exp.Expression) -> exp.Table:
-    """从建表、删表、查看结构、插入、更新、删除或查询语句中提取并校验目标表节点。"""
+    """从建表、删表、查看结构、插入、更新或删除语句中提取并校验目标表节点。"""
     if isinstance(statement, exp.Create):
         schema = statement.this
         if not isinstance(schema, exp.Schema) or not isinstance(schema.this, exp.Table):
@@ -95,14 +85,6 @@ def _extract_table_node(statement: exp.Expression) -> exp.Table:
         if not isinstance(statement.this, exp.Table):
             raise DatabaseError("必须提供有效的目标表名")
         table = statement.this
-    elif isinstance(statement, exp.Select):
-        from_clause = statement.args.get("from_")
-        if not isinstance(from_clause, exp.From):
-            raise DatabaseError("SELECT 语句必须包含 FROM 子句")
-        check_arguments(from_clause, {"this"})
-        if not isinstance(from_clause.this, exp.Table):
-            raise DatabaseError("FROM 子句只支持单张数据表")
-        table = from_clause.this
     else:
         raise DatabaseError(f"不支持的 SQL 语句类型: {type(statement).__name__}")
 
@@ -341,61 +323,6 @@ def bind_insert(statement: exp.Insert, schema: TableSchema) -> BoundInsert:
         rows.append(tuple(row_values))
 
     return BoundInsert(table_name=schema.name, rows=rows)
-
-
-def bind_select(statement: exp.Select, schema: TableSchema) -> BoundSelect:
-    """校验并绑定单表 SELECT 语句，解析投影列与可选 WHERE 条件。"""
-    check_arguments(statement, {"expressions", "from_", "where"})
-    table = _extract_table_node(statement)
-    if table.name.lower() != schema.name.lower():
-        raise DatabaseError(
-            f"SELECT 查询表 '{table.name}' 与表结构 '{schema.name}' 不匹配"
-        )
-
-    if not statement.expressions:
-        raise DatabaseError("SELECT 语句必须指定查询列")
-
-    expressions: list[exp.Expression] = []
-    column_names: list[str] = []
-    for expr_node in statement.expressions:
-        if isinstance(expr_node, exp.Star):
-            check_arguments(expr_node, set())
-            for column in schema.columns:
-                expressions.append(
-                    exp.Column(this=exp.Identifier(this=column.name, quoted=False))
-                )
-                column_names.append(column.name)
-            continue
-
-        if isinstance(expr_node, exp.Alias):
-            check_arguments(expr_node, {"this", "alias"})
-            alias_node = expr_node.args.get("alias")
-            if not isinstance(alias_node, exp.Identifier) or not alias_node.name:
-                raise DatabaseError(f"无效的列别名: {expr_node}")
-            target_expr = expr_node.this
-            if target_expr is None or isinstance(target_expr, (exp.Star, exp.Alias)):
-                raise DatabaseError(f"不支持对该表达式使用别名: {expr_node}")
-            output_name = alias_node.name
-        else:
-            target_expr = expr_node
-            if isinstance(target_expr, exp.Column):
-                _, output_name = _resolve_column(target_expr, schema)
-            else:
-                output_name = target_expr.sql(dialect="sqlite")
-
-        _validate_expression_columns(target_expr, schema)
-
-        expressions.append(target_expr)
-        column_names.append(output_name)
-
-    where_expr = _bind_where(statement, schema)
-
-    return BoundSelect(
-        table_name=schema.name,
-        expressions=tuple(expressions),
-        column_names=tuple(column_names),
-        where=where_expr,
-    )
 
 
 def bind_update(statement: exp.Update, schema: TableSchema) -> BoundUpdate:
