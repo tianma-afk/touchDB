@@ -22,7 +22,8 @@ from touchdb.planner import (
     bind_update,
     extract_table_name,
 )
-from touchdb.storage import TableData, TableStorage
+from touchdb.storage import CatalogStorage, RID, encode_row
+from touchdb.storage.slotted_page import MAX_RECORD_SIZE
 
 
 @dataclass(frozen=True)
@@ -38,8 +39,8 @@ class QueryResult:
 class Database:
     """TouchDB 数据库执行入口，串联 SQL 解析、绑定、存储与算子流水线。"""
 
-    def __init__(self, data_dir: Path | str = "data") -> None:
-        self.storage = TableStorage(data_dir)
+    def __init__(self, data_dir: Path | str = "data", pool_size: int = 64) -> None:
+        self.storage = CatalogStorage(data_dir, pool_size=pool_size)
 
     def execute(self, sql: str) -> QueryResult:
         """解析并执行单条 SQL 语句，返回结构化结果。"""
@@ -92,10 +93,10 @@ class Database:
 
     def _execute_describe(self, statement: exp.Describe) -> QueryResult:
         bound = bind_describe(statement)
-        table_data = self.storage.get_table(bound.table_name)
+        schema = self.storage.get_schema(bound.table_name)
         rows: list[Row] = [
             (column.name, column.data_type.value, column.nullable)
-            for column in table_data.schema.columns
+            for column in schema.columns
         ]
         return QueryResult(
             columns=("column", "type", "nullable"),
@@ -104,16 +105,26 @@ class Database:
 
     def _execute_insert(self, statement: exp.Insert) -> QueryResult:
         table_name = extract_table_name(statement)
-        table_data = self.storage.get_table(table_name)
-        bound = bind_insert(statement, table_data.schema)
+        table_entry = self.storage.get_table(table_name)
+        table_heap = table_entry.heap
+        bound = bind_insert(statement, table_entry.schema)
 
-        # 写盘失败时回滚本次追加的内存行，避免内存状态与持久化文件不一致
-        previous_count = len(table_data.rows)
-        table_data.rows.extend(bound.rows)
+        # 逐行插入并记录 RID；若中途报错（如单行超页上限或刷盘异常），删除本批已插入记录回滚
+        inserted_rids: list[RID] = []
         try:
-            self.storage.save_table(table_data)
+            for row in bound.rows:
+                inserted_rids.append(table_heap.insert_row(row))
+            table_heap.flush()
         except Exception:
-            del table_data.rows[previous_count:]
+            for rid in reversed(inserted_rids):
+                try:
+                    table_heap.delete_row(rid)
+                except Exception:
+                    pass
+            try:
+                table_heap.flush()
+            except Exception:
+                pass
             raise
 
         inserted_count = len(bound.rows)
@@ -124,17 +135,17 @@ class Database:
 
     def _execute_select(self, statement: exp.Select) -> QueryResult:
         table_name = extract_table_name(statement)
-        table_data = self.storage.get_table(table_name)
-        bound = bind_select(statement, table_data.schema)
+        table_entry = self.storage.get_table(table_name)
+        bound = bind_select(statement, table_entry.schema)
 
         evaluators = tuple(
-            compile_expression(expr, table_data.schema)
+            compile_expression(expr, table_entry.schema)
             for expr in bound.expressions
         )
 
-        pipeline: Iterable[Row] = Scan(table_data.rows)
+        pipeline: Iterable[Row] = Scan(table_entry.heap.iter_rows())
         if bound.where is not None:
-            predicate = compile_expression(bound.where, table_data.schema)
+            predicate = compile_expression(bound.where, table_entry.schema)
             pipeline = Filter(source=pipeline, predicate=predicate)
         projected = Project(source=pipeline, evaluators=evaluators)
         rows = list(projected)
@@ -143,8 +154,9 @@ class Database:
 
     def _execute_update(self, statement: exp.Update) -> QueryResult:
         table_name = extract_table_name(statement)
-        table_data = self.storage.get_table(table_name)
-        schema = table_data.schema
+        table_entry = self.storage.get_table(table_name)
+        schema = table_entry.schema
+        table_heap = table_entry.heap
         bound = bind_update(statement, schema)
 
         assignment_evaluators = [
@@ -157,12 +169,10 @@ class Database:
             else None
         )
 
-        # 先在临时列表中完成全部命中行的计算与约束校验，任何异常都不修改原行与磁盘文件
-        new_rows: list[Row] = []
-        updated_count = 0
-        for row in table_data.rows:
+        # 先扫描并预校验全部命中行的列约束与二进制编码长度，再修改表堆，避免中途报错或 Halloween Problem
+        planned_updates: list[tuple[RID, Row, Row]] = []
+        for rid, row in table_heap.iter_rows_with_rid():
             if predicate is not None and truth(predicate(row)) is not True:
-                new_rows.append(row)
                 continue
 
             updated_values = list(row)
@@ -170,11 +180,37 @@ class Database:
                 new_val = evaluator(row)
                 schema.columns[col_index].validate(new_val)
                 updated_values[col_index] = new_val
-            new_rows.append(tuple(updated_values))
-            updated_count += 1
+            new_row = tuple(updated_values)
+            encoded = encode_row(schema, new_row)
+            if len(encoded) > MAX_RECORD_SIZE:
+                raise DatabaseError(
+                    f"Record size {len(encoded)} exceeds max page record size {MAX_RECORD_SIZE}"
+                )
+            planned_updates.append((rid, row, new_row))
 
-        if updated_count > 0:
-            self._replace_rows_and_save(table_data, new_rows)
+        if planned_updates:
+            applied: list[tuple[RID, RID, Row]] = []
+            try:
+                for old_rid, old_row, new_row in planned_updates:
+                    new_rid = table_heap.update_row(old_rid, new_row)
+                    applied.append((old_rid, new_rid, old_row))
+                table_heap.flush()
+            except Exception:
+                for old_rid, new_rid, old_row in reversed(applied):
+                    try:
+                        if new_rid == old_rid:
+                            table_heap.update_row(old_rid, old_row)
+                        else:
+                            table_heap.delete_row(new_rid)
+                            table_heap.insert_row(old_row)
+                    except Exception:
+                        pass
+                try:
+                    table_heap.flush()
+                except Exception:
+                    pass
+                raise
+        updated_count = len(planned_updates)
 
         return QueryResult(
             message=f"Updated {updated_count} row(s) in '{bound.table_name}'.",
@@ -183,8 +219,9 @@ class Database:
 
     def _execute_delete(self, statement: exp.Delete) -> QueryResult:
         table_name = extract_table_name(statement)
-        table_data = self.storage.get_table(table_name)
-        schema = table_data.schema
+        table_entry = self.storage.get_table(table_name)
+        schema = table_entry.schema
+        table_heap = table_entry.heap
         bound = bind_delete(statement, schema)
 
         predicate = (
@@ -193,41 +230,40 @@ class Database:
             else None
         )
 
-        if predicate is None:
-            kept_rows: list[Row] = []
-            deleted_count = len(table_data.rows)
-        else:
-            kept_rows = []
-            deleted_count = 0
-            for row in table_data.rows:
-                if truth(predicate(row)) is True:
-                    deleted_count += 1
-                else:
-                    kept_rows.append(row)
+        # 先收集命中的 (RID, 原行)，确保 WHERE 表达式求值出错时不删除任何记录
+        targets: list[tuple[RID, Row]] = []
+        for rid, row in table_heap.iter_rows_with_rid():
+            if predicate is None or truth(predicate(row)) is True:
+                targets.append((rid, row))
 
-        if deleted_count > 0:
-            self._replace_rows_and_save(table_data, kept_rows)
+        if targets:
+            deleted_rows: list[Row] = []
+            try:
+                for rid, row in targets:
+                    if table_heap.delete_row(rid):
+                        deleted_rows.append(row)
+                table_heap.flush()
+            except Exception:
+                for old_row in deleted_rows:
+                    try:
+                        table_heap.insert_row(old_row)
+                    except Exception:
+                        pass
+                try:
+                    table_heap.flush()
+                except Exception:
+                    pass
+                raise
+        deleted_count = len(targets)
 
         return QueryResult(
             message=f"Deleted {deleted_count} row(s) from '{bound.table_name}'.",
             affected_rows=deleted_count,
         )
 
-    def _replace_rows_and_save(
-        self, table_data: TableData, new_rows: list[Row]
-    ) -> None:
-        """原子替换内存行并持久化；若写盘失败则回滚原内存行。"""
-        previous_rows = list(table_data.rows)
-        table_data.rows[:] = new_rows
-        try:
-            self.storage.save_table(table_data)
-        except Exception:
-            table_data.rows[:] = previous_rows
-            raise
-
     def close(self) -> None:
-        """关闭数据库实例并释放资源（预留生命周期钩子）。"""
-        return None
+        """关闭数据库实例并释放底层表堆与磁盘文件句柄。"""
+        self.storage.close()
 
     def __enter__(self) -> "Database":
         return self

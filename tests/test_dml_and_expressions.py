@@ -96,9 +96,11 @@ class TestDMLAndExpressions(unittest.TestCase):
                             before_rows,
                         )
 
-                # 6. 磁盘写回异常时，内存行状态也必须完整回滚
+                # 6. 刷盘异常时，内存与缓冲池行状态也必须完整回滚，不污染落盘文件
                 with patch.object(
-                    db.storage, "save_table", side_effect=OSError("disk full")
+                    db.storage.get_heap("Students"),
+                    "flush",
+                    side_effect=OSError("disk full"),
                 ):
                     with self.assertRaises(OSError):
                         db.execute("UPDATE Students SET Name = 'broken';")
@@ -141,9 +143,18 @@ class TestDMLAndExpressions(unittest.TestCase):
                 miss_del = db.execute("DELETE FROM Students WHERE Id = 999;")
                 self.assertEqual(miss_del.affected_rows, 0)
 
-                # 3. 写盘失败时回滚内存数据
+                # 3. WHERE 表达式求值出错时不删除任何行；刷盘失败时回滚已删除记录
+                with self.assertRaises(DatabaseError):
+                    db.execute("DELETE FROM Students WHERE 1 / (Id - 2) = 1;")
+                self.assertEqual(
+                    db.execute("SELECT Id FROM Students;").rows,
+                    [(2,), (3,)],
+                )
+
                 with patch.object(
-                    db.storage, "save_table", side_effect=OSError("io error")
+                    db.storage.get_heap("Students"),
+                    "flush",
+                    side_effect=OSError("io error"),
                 ):
                     with self.assertRaises(OSError):
                         db.execute("DELETE FROM Students;")

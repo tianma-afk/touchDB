@@ -68,101 +68,101 @@ class TestDatabaseMVP(unittest.TestCase):
 
     def test_constraints_and_error_handling(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            db = Database(tmp_dir)
-            db.execute(
-                "CREATE TABLE items (Id INTEGER NOT NULL, Label TEXT, Price REAL, Active BOOLEAN);"
-            )
+            with Database(tmp_dir) as db:
+                db.execute(
+                    "CREATE TABLE items (Id INTEGER NOT NULL, Label TEXT, Price REAL, Active BOOLEAN);"
+                )
 
-            # NOT NULL 校验（显式 NULL 与缺省列）
-            with self.assertRaises(DatabaseError):
-                db.execute("INSERT INTO items VALUES (NULL, 'a', 1.0, TRUE);")
-            with self.assertRaises(DatabaseError):
-                db.execute("INSERT INTO items (Label) VALUES ('missing_id');")
+                # NOT NULL 校验（显式 NULL 与缺省列）
+                with self.assertRaises(DatabaseError):
+                    db.execute("INSERT INTO items VALUES (NULL, 'a', 1.0, TRUE);")
+                with self.assertRaises(DatabaseError):
+                    db.execute("INSERT INTO items (Label) VALUES ('missing_id');")
 
-            # 类型不匹配校验
-            for bad_insert in [
-                "INSERT INTO items VALUES ('one', 'a', 1.0, TRUE);",
-                "INSERT INTO items VALUES (1.5, 'a', 1.0, TRUE);",
-                "INSERT INTO items VALUES (TRUE, 'a', 1.0, TRUE);",
-                "INSERT INTO items VALUES (1, 123, 1.0, TRUE);",
-                "INSERT INTO items VALUES (1, 'a', 'bad', TRUE);",
-                "INSERT INTO items VALUES (1, 'a', 1.0, 1);",
-            ]:
-                with self.subTest(sql=bad_insert):
-                    with self.assertRaises(DatabaseError):
-                        db.execute(bad_insert)
+                # 类型不匹配校验
+                for bad_insert in [
+                    "INSERT INTO items VALUES ('one', 'a', 1.0, TRUE);",
+                    "INSERT INTO items VALUES (1.5, 'a', 1.0, TRUE);",
+                    "INSERT INTO items VALUES (TRUE, 'a', 1.0, TRUE);",
+                    "INSERT INTO items VALUES (1, 123, 1.0, TRUE);",
+                    "INSERT INTO items VALUES (1, 'a', 'bad', TRUE);",
+                    "INSERT INTO items VALUES (1, 'a', 1.0, 1);",
+                ]:
+                    with self.subTest(sql=bad_insert):
+                        with self.assertRaises(DatabaseError):
+                            db.execute(bad_insert)
 
-            # 重复建表（含大小写不同）
-            with self.assertRaises(DatabaseError):
-                db.execute("CREATE TABLE ITEMS (id INTEGER);")
+                # 重复建表（含大小写不同）
+                with self.assertRaises(DatabaseError):
+                    db.execute("CREATE TABLE ITEMS (id INTEGER);")
 
-            # 操作不存在的表
-            with self.assertRaises(DatabaseError):
-                db.execute("SELECT * FROM ghost;")
-            with self.assertRaises(DatabaseError):
-                db.execute("INSERT INTO ghost VALUES (1);")
+                # 操作不存在的表
+                with self.assertRaises(DatabaseError):
+                    db.execute("SELECT * FROM ghost;")
+                with self.assertRaises(DatabaseError):
+                    db.execute("INSERT INTO ghost VALUES (1);")
 
-            # 未支持语句拦截
-            with self.assertRaises(DatabaseError):
-                db.execute("ALTER TABLE items ADD COLUMN extra INTEGER;")
+                # 未支持语句拦截
+                with self.assertRaises(DatabaseError):
+                    db.execute("ALTER TABLE items ADD COLUMN extra INTEGER;")
 
-            # 大小写不区分，但输出列名保持建表时的规范名称
-            db.execute("INSERT INTO ITEMS (id, label, price, active) VALUES (10, 'pen', 3.5, TRUE);")
-            case_res = db.execute("SELECT label, id FROM items WHERE ID = 10;")
-            self.assertEqual(case_res.columns, ("Label", "Id"))
-            self.assertEqual(case_res.rows, [("pen", 10)])
+                # 大小写不区分，但输出列名保持建表时的规范名称
+                db.execute("INSERT INTO ITEMS (id, label, price, active) VALUES (10, 'pen', 3.5, TRUE);")
+                case_res = db.execute("SELECT label, id FROM items WHERE ID = 10;")
+                self.assertEqual(case_res.columns, ("Label", "Id"))
+                self.assertEqual(case_res.rows, [("pen", 10)])
 
-            # 布尔与整数比较拦截（需要有非空行触发运行时比较）
-            with self.assertRaises(DatabaseError):
-                db.execute("SELECT * FROM items WHERE Id = TRUE;")
-            with self.assertRaises(DatabaseError):
-                db.execute("SELECT * FROM items WHERE Active = 1;")
+                # 布尔与整数比较拦截（需要有非空行触发运行时比较）
+                with self.assertRaises(DatabaseError):
+                    db.execute("SELECT * FROM items WHERE Id = TRUE;")
+                with self.assertRaises(DatabaseError):
+                    db.execute("SELECT * FROM items WHERE Active = 1;")
 
     def test_three_valued_logic_with_not_and_or(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
-            db = Database(tmp_dir)
-            db.execute(
-                "CREATE TABLE flags (id INTEGER NOT NULL, flag BOOLEAN, score INTEGER);"
-            )
-            db.execute(
-                "INSERT INTO flags VALUES "
-                "(1, TRUE, 10), "
-                "(2, FALSE, 10), "
-                "(3, TRUE, NULL), "
-                "(4, FALSE, NULL), "
-                "(5, NULL, 10), "
-                "(6, NULL, NULL);"
-            )
+            with Database(tmp_dir) as db:
+                db.execute(
+                    "CREATE TABLE flags (id INTEGER NOT NULL, flag BOOLEAN, score INTEGER);"
+                )
+                db.execute(
+                    "INSERT INTO flags VALUES "
+                    "(1, TRUE, 10), "
+                    "(2, FALSE, 10), "
+                    "(3, TRUE, NULL), "
+                    "(4, FALSE, NULL), "
+                    "(5, NULL, 10), "
+                    "(6, NULL, NULL);"
+                )
 
-            # True AND NULL -> UNKNOWN(过滤)；False AND NULL -> False(过滤)
-            and_res = db.execute(
-                "SELECT id FROM flags WHERE flag AND score > 5;"
-            )
-            self.assertEqual(and_res.rows, [(1,)])
+                # True AND NULL -> UNKNOWN(过滤)；False AND NULL -> False(过滤)
+                and_res = db.execute(
+                    "SELECT id FROM flags WHERE flag AND score > 5;"
+                )
+                self.assertEqual(and_res.rows, [(1,)])
 
-            # NOT (False AND NULL) -> True(保留)；NOT (True AND NULL) -> UNKNOWN(过滤)
-            not_and_res = db.execute(
-                "SELECT id FROM flags WHERE NOT (flag AND score > 5);"
-            )
-            self.assertEqual(not_and_res.rows, [(2,), (4,)])
+                # NOT (False AND NULL) -> True(保留)；NOT (True AND NULL) -> UNKNOWN(过滤)
+                not_and_res = db.execute(
+                    "SELECT id FROM flags WHERE NOT (flag AND score > 5);"
+                )
+                self.assertEqual(not_and_res.rows, [(2,), (4,)])
 
-            # True OR NULL -> True(保留)；False OR NULL -> UNKNOWN(过滤)
-            or_res = db.execute(
-                "SELECT id FROM flags WHERE flag OR score > 5;"
-            )
-            self.assertEqual(or_res.rows, [(1,), (2,), (3,), (5,)])
+                # True OR NULL -> True(保留)；False OR NULL -> UNKNOWN(过滤)
+                or_res = db.execute(
+                    "SELECT id FROM flags WHERE flag OR score > 5;"
+                )
+                self.assertEqual(or_res.rows, [(1,), (2,), (3,), (5,)])
 
-            # NOT (False OR NULL) -> UNKNOWN(过滤)；NOT (False OR False) -> True
-            not_or_res = db.execute(
-                "SELECT id FROM flags WHERE NOT (flag OR score < 5);"
-            )
-            self.assertEqual(not_or_res.rows, [(2,)])
+                # NOT (False OR NULL) -> UNKNOWN(过滤)；NOT (False OR False) -> True
+                not_or_res = db.execute(
+                    "SELECT id FROM flags WHERE NOT (flag OR score < 5);"
+                )
+                self.assertEqual(not_or_res.rows, [(2,)])
 
-            # IS NOT NULL 联合逻辑测试
-            is_not_null_res = db.execute(
-                "SELECT id FROM flags WHERE flag IS NOT NULL AND score IS NULL;"
-            )
-            self.assertEqual(is_not_null_res.rows, [(3,), (4,)])
+                # IS NOT NULL 联合逻辑测试
+                is_not_null_res = db.execute(
+                    "SELECT id FROM flags WHERE flag IS NOT NULL AND score IS NULL;"
+                )
+                self.assertEqual(is_not_null_res.rows, [(3,), (4,)])
 
     def test_cli_execute_and_repl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -238,9 +238,10 @@ class TestDatabaseMVP(unittest.TestCase):
                 ):
                     self.assertEqual(main(["--data-dir", tmp_dir]), 0)
 
-            check_res = format_result(
-                Database(tmp_dir).execute("SELECT name FROM users WHERE id = 3;")
-            )
+            with Database(tmp_dir) as check_db:
+                check_res = format_result(
+                    check_db.execute("SELECT name FROM users WHERE id = 3;")
+                )
             self.assertIn("a;\nb", check_res)
 
             # 空结果集格式化检查

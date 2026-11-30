@@ -23,7 +23,8 @@ class TestDDLAndProjection(unittest.TestCase):
                     "CREATE TABLE IF NOT EXISTS Students (Id INTEGER NOT NULL, Name TEXT);"
                 )
                 self.assertIn("Students", created.message)
-                self.assertTrue((data_path / "Students.json").exists())
+                self.assertTrue((data_path / "Students.tdb").exists())
+                self.assertTrue((data_path / "catalog.json").exists())
 
                 db.execute("INSERT INTO Students VALUES (1, 'Alice');")
 
@@ -48,7 +49,7 @@ class TestDDLAndProjection(unittest.TestCase):
                 # DROP TABLE 不区分大小写删除内存与磁盘文件
                 dropped = db.execute("DROP TABLE students;")
                 self.assertIn("students", dropped.message.lower())
-                self.assertFalse((data_path / "Students.json").exists())
+                self.assertFalse((data_path / "Students.tdb").exists())
                 self.assertFalse(db.storage.has_table("Students"))
 
                 with self.assertRaises(DatabaseError):
@@ -65,7 +66,7 @@ class TestDDLAndProjection(unittest.TestCase):
                 db.execute("INSERT INTO Students VALUES ('S01');")
                 drop_existing = db.execute("DROP TABLE IF EXISTS students;")
                 self.assertIn("students", drop_existing.message.lower())
-                self.assertFalse((data_path / "Students.json").exists())
+                self.assertFalse((data_path / "Students.tdb").exists())
 
                 # 不支持的 DROP 选项或对象类型
                 with self.assertRaises(DatabaseError):
