@@ -5,6 +5,7 @@
 - 约定空闲页（新分配未写入或已释放）在磁盘上以全零页 `b"\x00" * PAGE_SIZE` 表示；
   由于合法的 SlottedPage 页头中 free_space_offset >= 16，重新打开文件时若发现某页
   前 16 字节或整页全零，即可确定其并非有效槽页头并自动恢复为空闲页，实现跨重启回收。
+- 可以挂接回滚日志（见 journal.py）：事务进行中，覆盖已有页之前先把旧镜像记进日志并落盘。
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from touchdb.errors import DatabaseError
+from touchdb.storage.journal import UndoJournal
 from touchdb.storage.slotted_page import HEADER_SIZE, PAGE_SIZE
 
 _ZERO_HEADER = b"\x00" * HEADER_SIZE
@@ -37,6 +39,7 @@ class DiskManager:
         self._page_count = 0
         self._free_pages: set[int] = set()
         self._free_heap: list[int] = []
+        self._journal: UndoJournal | None = None
 
         self.read_count: int = 0
         self.write_count: int = 0
@@ -114,7 +117,47 @@ class DiskManager:
                 f"Page ID {page_id} out of bounds [0, {self._page_count})"
             )
 
+    def _read_raw_page(self, handle: BinaryIO, page_id: int) -> bytes:
+        try:
+            handle.seek(page_id * PAGE_SIZE)
+            data = handle.read(PAGE_SIZE)
+        except OSError as error:
+            raise DatabaseError(
+                f"Failed to read page {page_id} from '{self._file_path}': {error}"
+            ) from error
+
+        if len(data) != PAGE_SIZE:
+            raise DatabaseError(
+                f"Incomplete read for page {page_id}: expected {PAGE_SIZE} bytes, got {len(data)}"
+            )
+        return data
+
+    def _active_journal(self) -> UndoJournal | None:
+        """返回进行中事务的日志；没挂日志或事务还没开始时返回 None。"""
+        if self._journal is not None and self._journal.is_active:
+            return self._journal
+        return None
+
+    def _back_up_old_image(self, journal: UndoJournal, page_id: int) -> None:
+        """记下文件原本的页数，并把事务开始前就存在的页的旧镜像记进日志（每页只记一次）。"""
+        file_name = self._file_path.name
+        # 本事务第一次改动这个文件之前页数不会变，所以此时的页数就是事务开始时的页数
+        journal.record_file_size(file_name, self._page_count)
+        original_page_count = journal.original_page_count(file_name)
+        # 事务开始后才新增的页，回滚时整页截掉，不需要旧镜像
+        if page_id >= original_page_count or journal.has_page(file_name, page_id):
+            return
+        old_image = self._read_raw_page(self._ensure_open(), page_id)
+        journal.record_page(file_name, page_id, old_image)
+
     def _write_raw_page(self, handle: BinaryIO, page_id: int, page_bytes: bytes | bytearray | memoryview) -> None:
+        # 写前日志：旧镜像必须先记进日志并落盘，之后才能覆盖数据页。
+        # 批量场景由提交流程先统一备份再落盘一次，这里发现还有没落盘的记录时兜底落盘。
+        journal = self._active_journal()
+        if journal is not None:
+            self._back_up_old_image(journal, page_id)
+            journal.make_durable()
+
         try:
             handle.seek(page_id * PAGE_SIZE)
             written = handle.write(page_bytes)
@@ -140,6 +183,32 @@ class DiskManager:
     def free_pages(self) -> set[int]:
         return set(self._free_pages)
 
+    def attach_journal(self, journal: UndoJournal) -> None:
+        """挂上回滚日志；日志按文件名定位数据文件，所以日志要和本文件放在同一个目录。"""
+        self._journal = journal
+
+    def journal_page(self, page_id: int) -> None:
+        """只把已有页的旧镜像备份进日志、不写数据页，供提交流程批量备份；没有进行中的事务时什么都不做。"""
+        self._ensure_open()
+        journal = self._active_journal()
+        if journal is not None:
+            self._validate_page_id(page_id)
+            self._back_up_old_image(journal, page_id)
+
+    def reload(self) -> None:
+        """重新打开文件并重读页数、重扫空闲页；数据文件被日志还原之后调用。"""
+        handle = self._ensure_open()
+        if not self._file_path.exists():
+            raise DatabaseError(f"Database file '{self._file_path}' no longer exists")
+
+        # 旧句柄的读缓冲里可能还是还原之前的内容，所以关掉重开，不能只重新计算页数
+        handle.close()
+        self._file = None
+        self._page_count = 0
+        self._free_pages.clear()
+        self._free_heap.clear()
+        self._open_file()
+
     def read_page(self, page_id: int) -> bytes:
         """读取指定页号的完整 4096 字节数据。"""
         handle = self._ensure_open()
@@ -147,18 +216,7 @@ class DiskManager:
         if page_id in self._free_pages:
             raise DatabaseError(f"Cannot read deallocated page {page_id}")
 
-        try:
-            handle.seek(page_id * PAGE_SIZE)
-            data = handle.read(PAGE_SIZE)
-        except OSError as error:
-            raise DatabaseError(
-                f"Failed to read page {page_id} from '{self._file_path}': {error}"
-            ) from error
-
-        if len(data) != PAGE_SIZE:
-            raise DatabaseError(
-                f"Incomplete read for page {page_id}: expected {PAGE_SIZE} bytes, got {len(data)}"
-            )
+        data = self._read_raw_page(handle, page_id)
         self.read_count += 1
         return data
 
