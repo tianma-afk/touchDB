@@ -1,5 +1,13 @@
-"""Iterator-based scan, filter, and projection operators."""
+"""基于迭代器的执行算子。"""
 
-from touchdb.execution.operators import Filter, Project, Scan
+from touchdb.execution.operators import (
+    Distinct,
+    Filter,
+    Limit,
+    Project,
+    Scan,
+    Sort,
+    SortKey,
+)
 
-__all__ = ["Filter", "Project", "Scan"]
+__all__ = ["Distinct", "Filter", "Limit", "Project", "Scan", "Sort", "SortKey"]
