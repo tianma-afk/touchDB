@@ -35,7 +35,7 @@ class TableSchema:
         raise DatabaseError(f"Column '{name}' not found in table '{self.name}'")
 
     def resolve_column(self, table_name: str | None, column_name: str) -> int:
-        """把列引用解析成列下标，写了表名时必须与本表同名（不区分大小写）。"""
+        """将列名对应到列下标，写了表名时必须与本表同名（不区分大小写）。"""
         if table_name and table_name.lower() != self.name.lower():
             raise DatabaseError(f"Unknown table '{table_name}'")
         return self.column_index(column_name)

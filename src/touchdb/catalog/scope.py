@@ -1,4 +1,4 @@
-"""查询范围：记录一条查询里能看到哪些表，并把列引用解析成拼接行里的下标。"""
+"""查询范围：记录一条查询里能看到哪些表，并将列名对应到拼接行里的下标。"""
 
 from dataclasses import dataclass
 
@@ -42,7 +42,7 @@ class Scope:
         return Scope(tables=self.tables + (new_table,))
 
     def resolve_column(self, table_name: str | None, column_name: str) -> int:
-        """把列引用解析成它在拼接行里的下标；写了表名就只在那张表里找。"""
+        """将列名对应到具体的拼接上下标；如果列名前指定了表名就只在那一张表里找，如果没指定，就在所有表中查找。"""
         matched_indexes: list[int] = []
         for table in self._tables_named_or_all(table_name):
             position = _find_column_position(table.schema, column_name)
@@ -60,11 +60,11 @@ class Scope:
         self, table_name: str | None = None
     ) -> list[tuple[ScopeTable, Column]]:
         """展开 * 或 表名.*：按拼接行的顺序列出 (表, 列)，没给表名时包含所有表。"""
-        return [
-            (table, column)
-            for table in self._tables_named_or_all(table_name)
-            for column in table.schema.columns
-        ]
+        ret = []
+        for table in self._tables_named_or_all(table_name):
+            for column in table.schema.columns:
+                ret.append((table, column))
+        return ret
 
     def column_at(self, index: int) -> Column:
         """取出拼接行里第 index 列对应的列定义。"""
