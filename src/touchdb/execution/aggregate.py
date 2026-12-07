@@ -1,4 +1,4 @@
-"""分组聚合算子：用字典按分组键哈希分组，逐行更新每个分组的累加器。"""
+"""聚合算子、分组算子"""
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -13,10 +13,13 @@ _SUPPORTED_FUNCTIONS = ("COUNT", "SUM", "AVG", "MIN", "MAX")
 
 @dataclass(frozen=True)
 class AggregateSpec:
-    """一个聚合调用的描述：函数名、参数求值器（None 表示 COUNT(*)）、是否先去重。"""
+    """聚合函数的描述：函数名、参数求值器，以及是否去重。"""
 
+    #函数名
     function: str
+    #参数求值器，None 表示 COUNT(*)，其他函数必须指定参数
     argument: Evaluator | None
+    # 是否先去重再计算，True 表示只计算不同的值，False 表示所有值都参与计算
     distinct: bool = False
 
     def __post_init__(self) -> None:
@@ -30,12 +33,12 @@ class AggregateSpec:
                 )
             if self.distinct:
                 raise DatabaseError("COUNT(*) 不支持 DISTINCT")
-        # frozen 数据类不允许直接赋值，这里绕过限制，把函数名统一成大写
         object.__setattr__(self, "function", function_name)
 
 
 def _require_number(value: Value, function: str) -> int | float:
-    """SUM 和 AVG 只接受数值；bool 在 Python 里属于 int，所以要单独拦截。"""
+    """检查参与 SUM 或 AVG 的值是否为数值类型"""
+    #此处使用type(value)而不是isinstance(value, (int, float))，因为 bool 是 int 的子类，True/False 也会被当作 1/0 参与计算
     if type(value) not in (int, float):
         raise DatabaseError(
             f"{function} 只能作用于数值类型，收到 '{type(value).__name__}'"
@@ -44,11 +47,11 @@ def _require_number(value: Value, function: str) -> int | float:
 
 
 class _Accumulator:
-    """某个分组里一个聚合函数的运行状态，每读入一行调用一次 add，最后用 result 取结果。"""
+    """聚合函数计算器，每读入一行调用一次 add，最后通过 result 获取结果。"""
 
     def __init__(self, spec: AggregateSpec) -> None:
         self._spec = spec
-        # COUNT(*) 时是读过的行数，其余函数是参与计算的非 NULL 值个数
+        # 对于COUNT(*) ，_count是读过的行数，对于其余函数，_count是参与计算的非 NULL 值的个数
         self._count = 0
         # 从整数 0 开始累加：全是整数时结果保持 int，一旦加入 float 就自动变成 float
         self._total: int | float = 0
@@ -56,7 +59,7 @@ class _Accumulator:
         self._seen_values: set[Value] = set()
 
     def add(self, row: Row) -> None:
-        """用一行数据更新累加状态。"""
+        """加入一行数据，就更新一次状态。"""
         if self._spec.argument is None:
             self._count += 1
             return
@@ -109,14 +112,14 @@ class _Accumulator:
         if function == "SUM":
             return self._total
         if function == "AVG":
-            # 用 / 做真除法，结果总是 float
+            # 用 / 做真除法，结果为 float 类型
             return self._total / self._count
         return self._extreme
 
 
 @dataclass
 class HashAggregate:
-    """哈希分组聚合算子：每个分组输出一行，内容是各分组键的值加上各聚合的结果。"""
+    """通过字典哈希实现分组，每个分组输出一行，输出一行的内容是各分组键的值加上各聚合的结果。"""
 
     source: Iterable[Row]
     group_evaluators: tuple[Evaluator, ...]
@@ -140,7 +143,12 @@ class HashAggregate:
         for group_key, accumulators in groups.items():
             results = tuple(accumulator.result() for accumulator in accumulators)
             yield group_key + results
+    #SELECT city, COUNT(*), SUM(price) FROM orders GROUP BY city
+    # 行	city	price
+    # 1	   北京	    10
+    # 2	   上海	    20
+    # 3	   北京	    30
 
     def _new_accumulators(self) -> list[_Accumulator]:
-        """为一个新分组创建与各聚合一一对应的累加器。"""
+        """为一个新分组创建与各聚合函数一一对应的累加器。"""
         return [_Accumulator(spec) for spec in self.aggregates]

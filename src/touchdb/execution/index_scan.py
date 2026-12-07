@@ -1,4 +1,4 @@
-"""索引扫描算子：先在 B+ 树里按键范围找到行位置，再回表读取整行。"""
+"""索引扫描算子"""
 
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -10,7 +10,7 @@ from touchdb.storage import TableHeap
 
 @dataclass
 class IndexScan:
-    """索引范围扫描算子，按键升序输出键落在范围内的整行记录。"""
+    """索引扫描算子，按键升序，输出键落在范围内的行。"""
 
     heap: TableHeap
     tree: BPlusTree
@@ -26,8 +26,8 @@ class IndexScan:
         entries = self.tree.range_search(
             self.low, self.high, self.low_inclusive, self.high_inclusive
         )
-        for _key, rid in entries:
-            row = self.heap.get_row(rid)
+        for _key, rowid in entries:
+            row = self.heap.get_row(rowid)
             # 索引条目指向已被删除的行时直接跳过，结果和全表扫描保持一致
             if row is not None:
                 yield row

@@ -1,5 +1,3 @@
-"""Small execution operators, joined together using Python iterators."""
-
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 
@@ -27,7 +25,7 @@ class Filter:
 
     def __iter__(self) -> Iterator[Row]:
         for row in self.source:
-            # 只有明确为 True 才放行，False 和 None (UNKNOWN) 均过滤掉
+            # 只有明确为 True 才放行，False 和 None (UNKNOWN) 都过滤掉
             if truth(self.predicate(row)) is True:
                 yield row
 
@@ -129,7 +127,7 @@ class Limit:
                 continue
             yield row
             output_count += 1
-            # 输出够了就立刻结束，不再向上游多拉一行
+            # 输出行数到达 Count 时就不再继续读上游
             if self.count is not None and output_count >= self.count:
                 return
 
@@ -143,7 +141,7 @@ class Distinct:
     def __iter__(self) -> Iterator[Row]:
         seen_rows: set[Row] = set()
         for row in self.source:
-            # 元组比较时 None == None，所以 NULL 自然被当作相同的值
+            # 元组中比较时 None == None，所以 NULL 自然被当作相同的值
             if row not in seen_rows:
                 seen_rows.add(row)
                 yield row

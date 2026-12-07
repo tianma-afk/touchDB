@@ -1,4 +1,4 @@
-"""连接算子：嵌套循环连接与哈希连接，输出行都是左行拼接右行。"""
+"""连接算子"""
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -32,7 +32,7 @@ def _join_one_left_row(
     join_type: JoinType,
     right_width: int,
 ) -> Iterator[Row]:
-    """把一个左行与候选右行逐个拼接并检查条件，LEFT 连接下一个都没匹配时补 NULL。"""
+    """把一个左行与候选右行逐个拼接并检查条件。LEFT 连接，没有匹配时补 NULL。"""
     has_match = False
     for right_row in candidate_rows:
         joined_row = left_row + right_row
@@ -77,12 +77,13 @@ def _hash_key(key_evaluators: tuple[Evaluator, ...], row: Row) -> HashKey | None
         return None
     # int 与 float 保持原样（1 与 1.0 相等且哈希相同，可以互相匹配）；
     # 文本与数字本来就不相等，在哈希表里自然匹配不上
+    # 只需要多处理 bool 类型，避免 True 与 1 匹配上
     return tuple(_mark_boolean(value) for value in key_values)
 
 
 @dataclass
 class HashJoin:
-    """哈希连接算子（等值连接）：读右表建哈希表，再逐个左行探测，输出顺序与左表一致。"""
+    """哈希连接算子：读右表建哈希表，再逐个左行探测，输出顺序与左表一致。"""
 
     left: Iterable[Row]
     right: Iterable[Row]
