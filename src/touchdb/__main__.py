@@ -1,4 +1,4 @@
-"""TouchDB 命令行界面与交互式终端（REPL）。"""
+"""TouchDB 命令行界面与交互式终端"""
 
 import argparse
 from collections.abc import Sequence

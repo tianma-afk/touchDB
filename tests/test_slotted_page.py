@@ -5,14 +5,14 @@ import unittest
 
 from touchdb.catalog import Column, DataType, TableSchema
 from touchdb.errors import DatabaseError
-from touchdb.storage.row_codec import decode_row, encode_row
-from touchdb.storage.slotted_page import (
-    HEADER_SIZE,
+from touchdb.storage import (
     MAX_RECORD_SIZE,
     PAGE_SIZE,
-    SLOT_SIZE,
     SlottedPage,
+    decode_row,
+    encode_row,
 )
+from touchdb.storage.slotted_page import HEADER_SIZE, SLOT_SIZE
 
 
 class TestRowCodec(unittest.TestCase):
@@ -81,14 +81,13 @@ class TestRowCodec(unittest.TestCase):
 
 
 class TestSlottedPage(unittest.TestCase):
-    """验证 4KB 槽页的插入、复用、碎片整理、原地更新与序列化。"""
+    """验证 4KB 槽页的插入、空槽复用、逻辑删除与序列化。"""
 
     def test_create_header_and_boundaries(self) -> None:
         page = SlottedPage.create(0)
         self.assertEqual(page.page_id, 0)
         self.assertEqual(page.slot_count, 0)
-        self.assertEqual(page.contiguous_free_space(), PAGE_SIZE - HEADER_SIZE)
-        self.assertEqual(page.total_free_space(), PAGE_SIZE - HEADER_SIZE)
+        self.assertEqual(page.free_space(), PAGE_SIZE - HEADER_SIZE)
 
         with self.assertRaises(DatabaseError):
             page.insert_record(b"")
@@ -98,7 +97,7 @@ class TestSlottedPage(unittest.TestCase):
         max_page = SlottedPage.create(1)
         max_rec = b"M" * MAX_RECORD_SIZE
         self.assertEqual(max_page.insert_record(max_rec), 0)
-        self.assertEqual(max_page.contiguous_free_space(), 0)
+        self.assertEqual(max_page.free_space(), 0)
         self.assertEqual(max_page.get_record(0), max_rec)
         self.assertIsNone(max_page.insert_record(b"a"))
 
@@ -118,60 +117,11 @@ class TestSlottedPage(unittest.TestCase):
         self.assertFalse(page.delete_record(3))
         self.assertIsNone(page.get_record(3))
 
-        # 插入新记录优先复用空槽 3
-        new_slot = page.insert_record(b"B" * 400)
+        # 剩余空间足够时优先复用空槽 3，且不增加 slot_count
+        new_slot = page.insert_record(b"B" * 40)
         self.assertEqual(new_slot, 3)
         self.assertEqual(page.slot_count, 8)
-        self.assertEqual(page.get_record(3), b"B" * 400)
-
-    def test_fragmentation_triggers_compact_and_preserves_slot_ids(self) -> None:
-        page = SlottedPage.create(5)
-        s0 = page.insert_record(b"0" * 1000)
-        s1 = page.insert_record(b"1" * 1000)
-        s2 = page.insert_record(b"2" * 1000)
-        s3 = page.insert_record(b"3" * 900)
-        self.assertEqual((s0, s1, s2, s3), (0, 1, 2, 3))
-
-        self.assertTrue(page.delete_record(1))
-        self.assertLess(page.contiguous_free_space(), 1100)
-        self.assertGreaterEqual(page.total_free_space(), 1100)
-
-        reused = page.insert_record(b"N" * 1100)
-        self.assertEqual(reused, 1)
-        self.assertEqual(page.slot_count, 4)
-        self.assertEqual(
-            list(page.iter_records()),
-            [
-                (0, b"0" * 1000),
-                (1, b"N" * 1100),
-                (2, b"2" * 1000),
-                (3, b"3" * 900),
-            ],
-        )
-        self.assertEqual(page.contiguous_free_space(), page.total_free_space())
-
-    def test_update_inplace_and_overflow_returns_false(self) -> None:
-        page = SlottedPage.create(7)
-        s0 = page.insert_record(b"A" * 1000)
-        s1 = page.insert_record(b"B" * 500)
-        assert s0 is not None and s1 is not None
-
-        # 新记录不长于旧记录时原地更新
-        self.assertTrue(page.update_record(s0, b"a" * 400))
-        self.assertEqual(page.get_record(s0), b"a" * 400)
-        self.assertEqual(page.get_record(s1), b"B" * 500)
-
-        # 新记录长于旧记录时返回 False 且不破坏原记录
-        before_bytes = page.to_bytes()
-        self.assertFalse(page.update_record(s0, b"X" * 401))
-        self.assertEqual(page.to_bytes(), before_bytes)
-
-        # 已删除或越界槽位报错
-        self.assertTrue(page.delete_record(s1))
-        with self.assertRaises(DatabaseError):
-            page.update_record(s1, b"y")
-        with self.assertRaises(DatabaseError):
-            page.update_record(99, b"y")
+        self.assertEqual(page.get_record(3), b"B" * 40)
 
     def test_serialization_and_codec_integration(self) -> None:
         schema = TableSchema(

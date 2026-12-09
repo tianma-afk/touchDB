@@ -139,13 +139,18 @@ class TestSelectWithAlias(unittest.TestCase):
         for sql in [
             "SELECT id FROM students ORDER BY id;",
             "SELECT id FROM students LIMIT 1;",
+            "SELECT id FROM students OFFSET 1;",
             "SELECT DISTINCT id FROM students;",
             "SELECT age FROM students GROUP BY age;",
-            "SELECT s.id FROM students s JOIN students t ON s.id = t.id;",
-            "SELECT s.id FROM students s, students t;",
+            "SELECT age FROM students HAVING age > 10;",
+            "WITH cte AS (SELECT id FROM students) SELECT id FROM cte;",
+            "SELECT s.id FROM students s RIGHT JOIN students t ON s.id = t.id;",
+            "SELECT s.id FROM students s NATURAL JOIN students t;",
+            "SELECT s.id FROM students s JOIN students t USING (id);",
         ]:
             with self.subTest(sql=sql):
-                self.assert_select_fails(sql, "不支持的 SQL 子句或选项")
+                with self.assertRaises(DatabaseError):
+                    self.database.execute(sql)
 
     def test_plan_is_scan_then_filter_then_project(self) -> None:
         statement = parse_sql("SELECT s.name FROM students s WHERE s.age > 18;")

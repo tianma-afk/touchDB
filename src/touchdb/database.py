@@ -37,8 +37,8 @@ class QueryResult:
 class Database:
     """TouchDB 数据库执行入口，串联 SQL 解析、绑定、存储与算子流水线。"""
 
-    def __init__(self, data_dir: Path | str = "data", pool_size: int = 64) -> None:
-        self.storage = CatalogStorage(data_dir, pool_size=pool_size)
+    def __init__(self, data_dir: Path | str = "data") -> None:
+        self.storage = CatalogStorage(data_dir)
 
     def execute(self, sql: str) -> QueryResult:
         """解析并执行单条 SQL 语句，返回结构化结果。"""

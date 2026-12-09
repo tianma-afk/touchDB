@@ -26,7 +26,7 @@ _SLOT = struct.Struct(SLOT_FORMAT)
 
 
 class SlottedPage:
-    """管理单个 4KB 槽页的内存缓冲区及记录增删改查。"""
+    """管理单个 4KB 槽页的内存缓冲区及记录插、查、删操作。"""
 
     def __init__(
         self,
@@ -88,32 +88,22 @@ class SlottedPage:
         if isinstance(slot_id, bool) or not isinstance(slot_id, int) or not (0 <= slot_id < self.slot_count):
             raise DatabaseError(f"槽位号 {slot_id!r} 超出范围 [0, {self.slot_count})")
 
-    def _check_record(self, record: bytes) -> int:
-        if not isinstance(record, (bytes, bytearray, memoryview)):
-            raise DatabaseError("记录内容必须是字节类型")
-        if len(record) == 0 or len(record) > MAX_RECORD_SIZE:
-            raise DatabaseError(f"无效的记录长度 {len(record)}（必须在 1..{MAX_RECORD_SIZE} 字节之间）")
-        return len(record)
-
-    def contiguous_free_space(self) -> int:
-        """槽数组末尾到数据区起点之间的连续空闲字节数。"""
+    def free_space(self) -> int:
+        """槽数组末尾到数据区起点之间的剩余空闲字节数。"""
         return self.free_space_offset - (HEADER_SIZE + self.slot_count * SLOT_SIZE)
 
-    def total_free_space(self) -> int:
-        """包含已删除记录碎片在内的总空闲字节数（整理后可用空间）。"""
-        live_bytes = sum(self._read_slot(i)[1] for i in range(self.slot_count))
-        return PAGE_SIZE - (HEADER_SIZE + self.slot_count * SLOT_SIZE) - live_bytes
-
     def insert_record(self, record: bytes) -> int | None:
-        """插入记录并返回 slot_id；优先复用空槽，连续空间不够时先碎片整理，页满返回 None。"""
-        record_len = self._check_record(record)
+        """插入记录并返回 slot_id；优先复用空槽，空间不足返回 None。"""
+        if not isinstance(record, (bytes, bytearray, memoryview)):
+            raise DatabaseError("记录内容必须是字节类型")
+        record_len = len(record)
+        if record_len == 0 or record_len > MAX_RECORD_SIZE:
+            raise DatabaseError(f"无效的记录长度 {record_len}（必须在 1..{MAX_RECORD_SIZE} 字节之间）")
+
         empty_slot = next((i for i in range(self.slot_count) if self._read_slot(i)[1] == 0), None)
         required = record_len if empty_slot is not None else record_len + SLOT_SIZE
-
-        if self.contiguous_free_space() < required:
-            if self.total_free_space() < required:
-                return None
-            self.compact()
+        if self.free_space() < required:
+            return None
 
         self.free_space_offset -= record_len
         self._buffer[self.free_space_offset : self.free_space_offset + record_len] = record
@@ -142,34 +132,6 @@ class SlottedPage:
         self._write_slot(slot_id, 0, 0)
         self._buffer[offset : offset + length] = b"\x00" * length
         return True
-
-    def update_record(self, slot_id: int, new_record: bytes) -> bool:
-        """原地更新记录：新记录不长于旧记录时原地覆写并返回 True，否则返回 False 交由上层删旧插新。"""
-        self._check_slot_id(slot_id)
-        new_len = self._check_record(new_record)
-        old_offset, old_len = self._read_slot(slot_id)
-        if old_len == 0:
-            raise DatabaseError(f"槽位 {slot_id} 已被删除，无法更新")
-        if new_len > old_len:
-            return False
-
-        self._buffer[old_offset : old_offset + new_len] = new_record
-        self._buffer[old_offset + new_len : old_offset + old_len] = b"\x00" * (old_len - new_len)
-        self._write_slot(slot_id, old_offset, new_len)
-        return True
-
-    def compact(self) -> None:
-        """碎片整理：保持所有 slot_id 不变，把存活记录紧贴页尾重新排列。"""
-        live_records = list(self.iter_records())
-        slot_array_end = HEADER_SIZE + self.slot_count * SLOT_SIZE
-        cursor = PAGE_SIZE
-        for slot_id, record in live_records:
-            cursor -= len(record)
-            self._buffer[cursor : cursor + len(record)] = record
-            self._write_slot(slot_id, cursor, len(record))
-        self._buffer[slot_array_end:cursor] = b"\x00" * (cursor - slot_array_end)
-        self.free_space_offset = cursor
-        self._sync_header()
 
     def iter_records(self) -> Iterator[tuple[int, bytes]]:
         """按槽位顺序产出所有存活记录 (slot_id, record_bytes)。"""

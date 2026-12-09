@@ -1,8 +1,8 @@
-"""目录与分页表堆存储管理器
+"""目录与分页表堆存储管理器（Catalog Storage）。
 
 职责：
-- 将整个数据库的表结构存储到 data_dir/catalog.json
-- 将每张表独立存储到 TableHeap  (data_dir/<表名>.tdb)
+- 将全库表结构持久化到 `data_dir/catalog.json`（临时文件 + 原子替换）。
+- 为每张表维护独立的 `TableHeap`（`data_dir/<表名>.tdb`）。
 """
 
 from __future__ import annotations
@@ -25,15 +25,11 @@ class TableEntry:
 
 
 class CatalogStorage:
-    """统一管理 catalog.json 目录与各表 TableHeap """
+    """统一管理 `catalog.json` 目录与各表 `TableHeap`。"""
 
-    def __init__(self, data_dir: Path | str = "data", pool_size: int = 64) -> None:
-        if isinstance(pool_size, bool) or not isinstance(pool_size, int) or pool_size < 1:
-            raise DatabaseError(f"缓冲池大小 pool_size 必须是 >= 1 的整数，收到 {pool_size!r}")
-
+    def __init__(self, data_dir: Path | str = "data") -> None:
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
-        self.pool_size = pool_size
         self.catalog_path = self.data_dir / "catalog.json"
         self._tables: dict[str, TableEntry] = {}
         self._closed = False
@@ -61,9 +57,7 @@ class CatalogStorage:
                 key = schema.name.lower()
                 if key in self._tables:
                     raise DatabaseError(f"catalog.json 中存在重复的表名 '{schema.name}'")
-                heap = TableHeap.open(
-                    schema, self._table_file_path(schema.name), pool_size=self.pool_size
-                )
+                heap = TableHeap.open(schema, self._table_file_path(schema.name))
                 self._tables[key] = TableEntry(schema, heap)
         except Exception as error:
             self.close()
@@ -124,7 +118,7 @@ class CatalogStorage:
 
         table_path = self._table_file_path(schema.name)
         table_path.unlink(missing_ok=True)
-        heap = TableHeap.create(schema, table_path, pool_size=self.pool_size)
+        heap = TableHeap.create(schema, table_path)
         entry = TableEntry(schema, heap)
         self._tables[key] = entry
         try:
@@ -153,11 +147,6 @@ class CatalogStorage:
             raise
         entry.heap.drop()
         return True
-
-    def flush(self) -> None:
-        self._ensure_open()
-        for entry in self._tables.values():
-            entry.heap.flush()
 
     def close(self) -> None:
         """关闭所有表堆句柄。"""

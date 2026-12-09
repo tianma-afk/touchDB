@@ -13,7 +13,12 @@ from .binder import (
     bind_update,
     extract_table_name,
 )
-from .select_binder import BoundSelect, SelectItem, bind_select
+from .select_binder import (
+    BoundJoin,
+    BoundSelect,
+    SelectItem,
+    bind_select,
+)
 from .select_planner import SelectPlan, build_select_plan
 
 __all__ = [
@@ -21,6 +26,7 @@ __all__ = [
     "BoundDescribe",
     "BoundDropTable",
     "BoundInsert",
+    "BoundJoin",
     "BoundSelect",
     "BoundUpdate",
     "SelectItem",

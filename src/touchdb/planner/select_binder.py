@@ -1,4 +1,4 @@
-"""SELECT 语句的语义绑定"""
+"""SELECT 语句的语义绑定：支持单表与多表 JOIN、表别名、列投影与 WHERE 条件。"""
 
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -7,6 +7,7 @@ from sqlglot import exp
 
 from touchdb.catalog import Scope, TableSchema
 from touchdb.errors import DatabaseError
+from touchdb.execution import JoinType
 from touchdb.parser import check_arguments
 
 
@@ -19,20 +20,33 @@ class SelectItem:
 
 
 @dataclass(frozen=True)
+class BoundJoin:
+    """绑定完成后的单个 JOIN 步骤。"""
+
+    schema: TableSchema
+    alias: str | None
+    join_type: JoinType
+    on: exp.Expression | None
+    scope_before: Scope
+    scope_after: Scope
+
+
+@dataclass(frozen=True)
 class BoundSelect:
-    """绑定完成后的 SELECT：查询作用域、输出列及可选 WHERE 条件。"""
+    """绑定完成后的 SELECT：查询作用域、JOIN 步骤、输出列及可选 WHERE 条件。"""
 
     scope: Scope
     items: tuple[SelectItem, ...]
     where: exp.Expression | None
+    joins: tuple[BoundJoin, ...] = ()
 
 
 def bind_select(
     statement: exp.Select, lookup_schema: Callable[[str], TableSchema]
 ) -> BoundSelect:
-    """校验并绑定单表 SELECT 语句。"""
-    check_arguments(statement, {"expressions", "from_", "where"})
-    scope = _bind_from(statement, lookup_schema)
+    """校验并绑定 SELECT 语句（仅支持 FROM / JOIN / WHERE / 投影）。"""
+    check_arguments(statement, {"expressions", "from_", "joins", "where"})
+    scope, joins = _bind_from_and_joins(statement, lookup_schema)
 
     if not statement.expressions:
         raise DatabaseError("SELECT 必须至少指定一个输出列")
@@ -49,19 +63,15 @@ def bind_select(
         _validate_columns(where_clause.this, scope)
         where = where_clause.this
 
-    return BoundSelect(scope=scope, items=tuple(items), where=where)
+    return BoundSelect(scope=scope, items=tuple(items), where=where, joins=tuple(joins))
 
 
-def _bind_from(statement: exp.Select, lookup_schema: Callable[[str], TableSchema]) -> Scope:
-    """解析 FROM 中的单张表及可选别名，构造 Scope。"""
-    from_clause = statement.args.get("from_")
-    if not isinstance(from_clause, exp.From):
-        raise DatabaseError("SELECT 语句必须包含 FROM 子句")
-    check_arguments(from_clause, {"this"})
-
-    table = from_clause.this
+def _extract_table_and_alias(
+    table: exp.Expression, lookup_schema: Callable[[str], TableSchema]
+) -> tuple[TableSchema, str | None]:
+    """解析单个表节点及可选别名。"""
     if not isinstance(table, exp.Table) or not table.name:
-        raise DatabaseError("FROM 子句当前仅支持单张有效表")
+        raise DatabaseError("FROM / JOIN 仅支持有效的表名")
     check_arguments(table, {"this", "alias"})
 
     alias_node = table.args.get("alias")
@@ -72,7 +82,66 @@ def _bind_from(statement: exp.Select, lookup_schema: Callable[[str], TableSchema
             raise DatabaseError(f"无效的表别名: {alias_node}")
         alias = alias_node.name
 
-    return Scope.of_table(lookup_schema(table.name), alias)
+    return lookup_schema(table.name), alias
+
+
+def _bind_from_and_joins(
+    statement: exp.Select, lookup_schema: Callable[[str], TableSchema]
+) -> tuple[Scope, list[BoundJoin]]:
+    """解析 FROM 基表及所有 JOIN 子句，逐步扩展 Scope。"""
+    from_clause = statement.args.get("from_")
+    if not isinstance(from_clause, exp.From):
+        raise DatabaseError("SELECT 语句必须包含 FROM 子句")
+    check_arguments(from_clause, {"this"})
+
+    base_schema, base_alias = _extract_table_and_alias(from_clause.this, lookup_schema)
+    scope = Scope.of_table(base_schema, base_alias)
+
+    bound_joins: list[BoundJoin] = []
+    for join_node in statement.args.get("joins") or []:
+        if not isinstance(join_node, exp.Join):
+            raise DatabaseError(f"无效的 JOIN 子句: {join_node}")
+        check_arguments(join_node, {"this", "side", "kind", "on"})
+
+        side = (join_node.args.get("side") or "").upper()
+        kind = (join_node.args.get("kind") or "").upper()
+        on_expr = join_node.args.get("on")
+
+        if side == "LEFT":
+            if kind not in ("", "OUTER"):
+                raise DatabaseError(f"不支持的连接类型: {side} {kind}")
+            join_type = JoinType.LEFT
+        elif side == "":
+            if kind == "CROSS":
+                if on_expr is not None:
+                    raise DatabaseError("CROSS JOIN 不允许指定 ON 条件")
+                join_type = JoinType.INNER
+            elif kind in ("", "INNER"):
+                join_type = JoinType.INNER
+            else:
+                raise DatabaseError(f"不支持的连接类型: {kind}")
+        else:
+            raise DatabaseError(f"不支持的连接类型: {side} {kind}".strip())
+
+        right_schema, right_alias = _extract_table_and_alias(join_node.this, lookup_schema)
+        scope_before = scope
+        scope = scope.with_table(right_schema, right_alias)
+
+        if on_expr is not None:
+            _validate_columns(on_expr, scope)
+
+        bound_joins.append(
+            BoundJoin(
+                schema=right_schema,
+                alias=right_alias,
+                join_type=join_type,
+                on=on_expr,
+                scope_before=scope_before,
+                scope_after=scope,
+            )
+        )
+
+    return scope, bound_joins
 
 
 def _expand_star(scope: Scope, table_name: str | None) -> list[SelectItem]:
