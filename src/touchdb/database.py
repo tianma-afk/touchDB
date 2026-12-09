@@ -20,8 +20,7 @@ from touchdb.planner import (
     build_select_plan,
     extract_table_name,
 )
-from touchdb.storage import CatalogStorage, RID, encode_row
-from touchdb.storage.slotted_page import MAX_RECORD_SIZE
+from touchdb.storage import CatalogStorage, MAX_RECORD_SIZE, RecordID, RowConverter
 
 
 @dataclass(frozen=True)
@@ -107,8 +106,8 @@ class Database:
         table_heap = table_entry.heap
         bound = bind_insert(statement, table_entry.schema)
 
-        # 逐行插入并记录 RID；若中途报错（如单行超页上限或刷盘异常），删除本批已插入记录回滚
-        inserted_rids: list[RID] = []
+        # 逐行插入并记录行ID；若中途报错（如单行超页上限或刷盘异常），删除本批已插入记录回滚
+        inserted_rids: list[RecordID] = []
         try:
             for row in bound.rows:
                 inserted_rids.append(table_heap.insert_row(row))
@@ -153,8 +152,9 @@ class Database:
             else None
         )
 
-        # 先扫描并预校验全部命中行的列约束与二进制编码长度，再修改表堆，避免中途报错或 Halloween Problem
-        planned_updates: list[tuple[RID, Row, Row]] = []
+        # 先扫描并预校验全部命中行的列约束与编码长度，再修改表堆，避免中途报错或 Halloween Problem
+        converter = RowConverter(schema)
+        planned_updates: list[tuple[RecordID, Row, Row]] = []
         for rid, row in table_heap.iter_rows_with_rid():
             if predicate is not None and truth(predicate(row)) is not True:
                 continue
@@ -165,7 +165,7 @@ class Database:
                 schema.columns[col_index].validate(new_val)
                 updated_values[col_index] = new_val
             new_row = tuple(updated_values)
-            encoded = encode_row(schema, new_row)
+            encoded = converter.row_to_bytes(new_row)
             if len(encoded) > MAX_RECORD_SIZE:
                 raise DatabaseError(
                     f"记录长度 {len(encoded)} 字节超出单页最大记录限制 {MAX_RECORD_SIZE} 字节"
@@ -173,7 +173,7 @@ class Database:
             planned_updates.append((rid, row, new_row))
 
         if planned_updates:
-            applied: list[tuple[RID, RID, Row]] = []
+            applied: list[tuple[RecordID, RecordID, Row]] = []
             try:
                 for old_rid, old_row, new_row in planned_updates:
                     new_rid = table_heap.update_row(old_rid, new_row)
@@ -214,8 +214,8 @@ class Database:
             else None
         )
 
-        # 先收集命中的 (RID, 原行)，确保 WHERE 表达式求值出错时不删除任何记录
-        targets: list[tuple[RID, Row]] = []
+        # 先收集命中的 (RecordID, 原行)，确保 WHERE 表达式求值出错时不删除任何记录
+        targets: list[tuple[RecordID, Row]] = []
         for rid, row in table_heap.iter_rows_with_rid():
             if predicate is None or truth(predicate(row)) is True:
                 targets.append((rid, row))

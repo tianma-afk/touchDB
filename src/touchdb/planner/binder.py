@@ -1,5 +1,6 @@
-"""DDL 与 DML 语句的语义绑定
-CREATE / DROP / DESCRIBE / SHOW / INSERT / UPDATE / DELETE """
+"""DDL 与 DML 语句绑定的定义"""
+
+from __future__ import annotations
 
 from dataclasses import dataclass
 
@@ -9,7 +10,7 @@ from touchdb.catalog import Column, DataType, Row, TableSchema, Value
 from touchdb.errors import DatabaseError
 from touchdb.parser import check_arguments
 
-_TYPE_MAP = {
+TYPE_MAP = {
     exp.DataType.Type.INT: DataType.INTEGER,
     exp.DataType.Type.BIGINT: DataType.INTEGER,
     exp.DataType.Type.SMALLINT: DataType.INTEGER,
@@ -26,23 +27,31 @@ _TYPE_MAP = {
 
 @dataclass(frozen=True)
 class BoundDropTable:
+    """DROP TABLE 语句绑定结果"""
+
     table_name: str
     if_exists: bool = False
 
 
 @dataclass(frozen=True)
 class BoundDescribe:
+    """DESCRIBE 语句绑定结果"""
+
     table_name: str
 
 
 @dataclass(frozen=True)
 class BoundInsert:
+    """INSERT 语句绑定结果"""
+
     table_name: str
     rows: list[Row]
 
 
 @dataclass(frozen=True)
 class BoundUpdate:
+    """UPDATE 语句绑定结果"""
+
     table_name: str
     assignments: list[tuple[int, exp.Expression]]
     where: exp.Expression | None
@@ -50,12 +59,14 @@ class BoundUpdate:
 
 @dataclass(frozen=True)
 class BoundDelete:
+    """DELETE 语句绑定结果"""
+
     table_name: str
     where: exp.Expression | None
 
 
 def extract_table_name(statement: exp.Expression) -> str:
-    """从 SQL 语句中提取并校验目标表名。"""
+    """从 SQL 语句中提取并校验目标表名"""
     target = statement.this
     if isinstance(statement, exp.Create):
         # CREATE TABLE students (id INT, age INT)
@@ -81,14 +92,16 @@ def extract_table_name(statement: exp.Expression) -> str:
     return table.name
 
 
-def _check_table_matches(statement: exp.Expression, schema: TableSchema) -> None:
+def check_table_matches(statement: exp.Expression, schema: TableSchema) -> None:
+    """检查语句中的目标表名与给定表结构是否一致"""
     # 校验 SQL 语句中的目标表名与表结构是否匹配，避免内部调用出错
-    name = extract_table_name(statement)
-    if name.lower() != schema.name.lower():
-        raise DatabaseError(f"目标表 '{name}' 与表结构 '{schema.name}' 不匹配")
+    table_name = extract_table_name(statement)
+    if table_name.lower() != schema.name.lower():
+        raise DatabaseError(f"目标表 '{table_name}' 与表结构 '{schema.name}' 不匹配")
 
 
-def _parse_number(raw: str) -> int | float:
+def parse_number(raw: str) -> int | float:
+    """将数字字符串解析为 int 或 float"""
     for converter in (int, float):
         try:
             return converter(raw)
@@ -97,15 +110,15 @@ def _parse_number(raw: str) -> int | float:
     raise DatabaseError(f"无效的数字字面量: {raw}")
 
 
-def _parse_insert_literal(node: exp.Expression) -> Value:
-    """将 INSERT VALUES 中的常量节点转为 Python 值。"""
+def parse_insert_literal(node: exp.Expression) -> Value:
+    """将 INSERT VALUES 中的常量节点转换为 Python 值"""
     if isinstance(node, exp.Literal):
         if node.is_string:
             return node.this
         if node.is_number:
-            return _parse_number(node.this)
+            return parse_number(node.this)
     if isinstance(node, exp.Neg) and isinstance(node.this, exp.Literal) and node.this.is_number:
-        return -_parse_number(node.this.this)
+        return -parse_number(node.this.this)
     if isinstance(node, exp.Boolean):
         return node.this if isinstance(node.this, bool) else str(node.this).lower() == "true"
     if isinstance(node, exp.Null):
@@ -113,36 +126,37 @@ def _parse_insert_literal(node: exp.Expression) -> Value:
     raise DatabaseError(f"INSERT VALUES 仅支持字面量常量，不支持: {node}")
 
 
-def _resolve_column(node: exp.Column, schema: TableSchema) -> tuple[int, str]:
-    """校验单表列引用并返回 (列下标, 规范列名)。"""
+def resolve_column(node: exp.Column, schema: TableSchema) -> tuple[int, str]:
+    """校验单表列引用并返回列下标与规范列名"""
     check_arguments(node, {"this", "table"})
     if not isinstance(node.this, exp.Identifier):
         raise DatabaseError(f"不支持的列表达式: {node}")
     if node.table and node.table.lower() != schema.name.lower():
         raise DatabaseError(f"列引用中的表名 '{node.table}' 与目标表 '{schema.name}' 不匹配")
-    idx = schema.column_index(node.name)
-    return idx, schema.columns[idx].name
+    col_index = schema.column_index(node.name)
+    return col_index, schema.columns[col_index].name
 
 
-def _validate_columns(expr: exp.Expression, schema: TableSchema) -> None:
-    for col_node in expr.find_all(exp.Column):
-        _resolve_column(col_node, schema)
+def validate_columns(expression: exp.Expression, schema: TableSchema) -> None:
+    """校验表达式中的所有列引用是否存在于目标表中"""
+    for col_node in expression.find_all(exp.Column):
+        resolve_column(col_node, schema)
 
 
-def _bind_where(statement: exp.Expression, schema: TableSchema) -> exp.Expression | None:
-    """提取并校验可选的 WHERE 条件。"""
+def bind_where(statement: exp.Expression, schema: TableSchema) -> exp.Expression | None:
+    """提取并校验可选的 WHERE 条件表达式"""
     where_clause = statement.args.get("where")
     if where_clause is None:
         return None
     if not isinstance(where_clause, exp.Where) or where_clause.this is None:
         raise DatabaseError(f"无效的 WHERE 子句: {where_clause}")
     check_arguments(where_clause, {"this"})
-    _validate_columns(where_clause.this, schema)
+    validate_columns(where_clause.this, schema)
     return where_clause.this
 
 
 def bind_create_table(statement: exp.Create) -> tuple[TableSchema, bool]:
-    """绑定 CREATE TABLE，返回 (表结构, 是否启用 IF NOT EXISTS)。"""
+    """绑定 CREATE TABLE 语句，返回表结构与 IF NOT EXISTS 标志"""
     check_arguments(statement, {"this", "kind", "exists"})
     if statement.args.get("kind") != "TABLE":
         raise DatabaseError("仅支持 CREATE TABLE 语句")
@@ -161,7 +175,7 @@ def bind_create_table(statement: exp.Create) -> tuple[TableSchema, bool]:
 
         name = col_def.name
         kind = col_def.args.get("kind")
-        if not isinstance(kind, exp.DataType) or kind.this not in _TYPE_MAP:
+        if not isinstance(kind, exp.DataType) or kind.this not in TYPE_MAP:
             raise DatabaseError(f"列 '{name}' 的数据类型不受支持: {kind}")
 
         nullable = True
@@ -170,25 +184,31 @@ def bind_create_table(statement: exp.Create) -> tuple[TableSchema, bool]:
                 nullable = False
             else:
                 raise DatabaseError(f"列 '{name}' 包含不支持的约束")
-        columns.append(Column(name=name, data_type=_TYPE_MAP[kind.this], nullable=nullable))
+        columns.append(Column(name=name, data_type=TYPE_MAP[kind.this], nullable=nullable))
 
-    return TableSchema(name=table_name, columns=tuple(columns)), bool(statement.args.get("exists"))
+    if_not_exists = bool(statement.args.get("exists"))
+    return TableSchema(name=table_name, columns=tuple(columns)), if_not_exists
 
 
 def bind_drop_table(statement: exp.Drop) -> BoundDropTable:
+    """绑定 DROP TABLE 语句"""
     check_arguments(statement, {"this", "kind", "exists"})
     if statement.args.get("kind") != "TABLE":
         raise DatabaseError("仅支持 DROP TABLE 语句")
-    return BoundDropTable(table_name=extract_table_name(statement), if_exists=bool(statement.args.get("exists")))
+    return BoundDropTable(
+        table_name=extract_table_name(statement),
+        if_exists=bool(statement.args.get("exists")),
+    )
 
 
 def bind_describe(statement: exp.Describe) -> BoundDescribe:
+    """绑定 DESCRIBE 语句"""
     check_arguments(statement, {"this"})
     return BoundDescribe(table_name=extract_table_name(statement))
 
 
 def bind_show_tables(statement: exp.Expression) -> None:
-    """校验 SHOW TABLES（兼容 SQLGlot 解析出的 Show 与 Command 两种节点）。"""
+    """校验 SHOW TABLES 语句"""
     if isinstance(statement, exp.Show):
         check_arguments(statement, {"this"})
         if isinstance(statement.this, str) and statement.this.strip().upper() == "TABLES":
@@ -208,9 +228,9 @@ def bind_show_tables(statement: exp.Expression) -> None:
 
 
 def bind_insert(statement: exp.Insert, schema: TableSchema) -> BoundInsert:
-    """绑定 INSERT INTO ... VALUES，把每行字面量按表结构补齐并校验。"""
+    """绑定 INSERT INTO ... VALUES 语句，按表结构对齐并校验每行字面量"""
     check_arguments(statement, {"this", "expression"})
-    _check_table_matches(statement, schema)
+    check_table_matches(statement, schema)
 
     # 解析目标列顺序：未指定列名时按建表顺序插入全部列
     if isinstance(statement.this, exp.Schema):
@@ -222,10 +242,10 @@ def bind_insert(statement: exp.Insert, schema: TableSchema) -> BoundInsert:
         for col_node in col_nodes:
             if not isinstance(col_node, exp.Identifier):
                 raise DatabaseError(f"无效的列名: {col_node}")
-            idx = schema.column_index(col_node.name)
-            if idx in target_indices:
+            col_index = schema.column_index(col_node.name)
+            if col_index in target_indices:
                 raise DatabaseError(f"INSERT 中存在重复的列名: '{col_node.name}'")
-            target_indices.append(idx)
+            target_indices.append(col_index)
     else:
         target_indices = list(range(len(schema.columns)))
 
@@ -244,44 +264,44 @@ def bind_insert(statement: exp.Insert, schema: TableSchema) -> BoundInsert:
                 f"VALUES 列数 ({len(tuple_node.expressions)}) 与目标列数 ({len(target_indices)}) 不匹配"
             )
         row_values: list[Value] = [None] * len(schema.columns)
-        for col_idx, val_node in zip(target_indices, tuple_node.expressions):
-            row_values[col_idx] = _parse_insert_literal(val_node)
-        for col, val in zip(schema.columns, row_values):
-            col.validate(val)
+        for col_index, val_node in zip(target_indices, tuple_node.expressions):
+            row_values[col_index] = parse_insert_literal(val_node)
+        for column, value in zip(schema.columns, row_values):
+            column.validate(value)
         rows.append(tuple(row_values))
 
     return BoundInsert(table_name=schema.name, rows=rows)
 
 
 def bind_update(statement: exp.Update, schema: TableSchema) -> BoundUpdate:
-    """绑定单表 UPDATE：校验每个 SET 赋值目标列、右值表达式与可选 WHERE 条件。"""
+    """绑定单表 UPDATE 语句，校验 SET 赋值与可选 WHERE 条件"""
     check_arguments(statement, {"this", "expressions", "where"})
-    _check_table_matches(statement, schema)
+    check_table_matches(statement, schema)
     if not statement.expressions:
         raise DatabaseError("UPDATE 语句必须指定至少一个 SET 赋值")
 
     assignments: list[tuple[int, exp.Expression]] = []
-    seen: set[int] = set()
+    seen_columns: set[int] = set()
     for assign in statement.expressions:
         if not isinstance(assign, exp.EQ) or not isinstance(assign.this, exp.Column) or assign.expression is None:
             raise DatabaseError(f"无效的 UPDATE 赋值表达式: {assign}")
         check_arguments(assign, {"this", "expression"})
-        col_idx, col_name = _resolve_column(assign.this, schema)
-        if col_idx in seen:
+        col_index, col_name = resolve_column(assign.this, schema)
+        if col_index in seen_columns:
             raise DatabaseError(f"UPDATE 中存在重复的赋值列: '{col_name}'")
-        seen.add(col_idx)
-        _validate_columns(assign.expression, schema)
-        assignments.append((col_idx, assign.expression))
+        seen_columns.add(col_index)
+        validate_columns(assign.expression, schema)
+        assignments.append((col_index, assign.expression))
 
     return BoundUpdate(
         table_name=schema.name,
         assignments=assignments,
-        where=_bind_where(statement, schema),
+        where=bind_where(statement, schema),
     )
 
 
 def bind_delete(statement: exp.Delete, schema: TableSchema) -> BoundDelete:
-    """绑定单表 DELETE 语句及可选 WHERE 条件。"""
+    """绑定单表 DELETE 语句及可选 WHERE 条件"""
     check_arguments(statement, {"this", "where"})
-    _check_table_matches(statement, schema)
-    return BoundDelete(table_name=schema.name, where=_bind_where(statement, schema))
+    check_table_matches(statement, schema)
+    return BoundDelete(table_name=schema.name, where=bind_where(statement, schema))

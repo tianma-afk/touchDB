@@ -1,3 +1,5 @@
+"""查询规划模块"""
+
 from .binder import (
     BoundDelete,
     BoundDescribe,

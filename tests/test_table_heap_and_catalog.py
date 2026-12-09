@@ -7,7 +7,7 @@ import unittest
 
 from touchdb import Database, DatabaseError
 from touchdb.catalog import Column, DataType, TableSchema
-from touchdb.storage import CatalogStorage, MAX_RECORD_SIZE, PAGE_SIZE, RID, TableHeap
+from touchdb.storage import CatalogStorage, MAX_RECORD_SIZE, PAGE_SIZE, RecordID, TableHeap
 
 
 class TestTableHeapAndCatalog(unittest.TestCase):
@@ -23,13 +23,13 @@ class TestTableHeapAndCatalog(unittest.TestCase):
             ),
         )
 
-    def test_rid_frozen_and_ordered(self) -> None:
-        rid_a = RID(0, 1)
-        rid_b = RID(0, 2)
-        rid_c = RID(1, 0)
+    def test_record_id_frozen_and_ordered(self) -> None:
+        rid_a = RecordID(0, 1)
+        rid_b = RecordID(0, 2)
+        rid_c = RecordID(1, 0)
         self.assertLess(rid_a, rid_b)
         self.assertLess(rid_b, rid_c)
-        self.assertEqual(len({rid_a, RID(0, 1), rid_c}), 2)
+        self.assertEqual(len({rid_a, RecordID(0, 1), rid_c}), 2)
         with self.assertRaises(FrozenInstanceError):
             rid_a.slot_id = 9  # type: ignore[misc]
 
@@ -46,7 +46,7 @@ class TestTableHeapAndCatalog(unittest.TestCase):
 
             self.assertEqual(tdb_path.stat().st_size, heap.page_count * PAGE_SIZE)
 
-            with TableHeap.open(self.schema, tdb_path) as reopened:
+            with TableHeap.load_from_file(self.schema, tdb_path) as reopened:
                 self.assertEqual(list(reopened.iter_rows_with_rid()), list(zip(rids, rows)))
                 self.assertEqual(list(reopened.iter_rows()), rows)
 
@@ -54,7 +54,7 @@ class TestTableHeapAndCatalog(unittest.TestCase):
             bad_path = Path(tmp_dir) / "corrupt.tdb"
             bad_path.write_bytes(b"123")
             with self.assertRaises(DatabaseError):
-                TableHeap.open(self.schema, bad_path)
+                TableHeap.load_from_file(self.schema, bad_path)
 
     def test_delete_update_and_drop(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -65,22 +65,23 @@ class TestTableHeapAndCatalog(unittest.TestCase):
                 rids = [heap.insert_row(row) for row in initial_rows]
                 self.assertGreaterEqual(len({rid.page_id for rid in rids}), 2)
 
-                # 1. 更新（删旧插新）
+                # 1. 原地缩小更新保留原行ID
                 updated_row = (1, "short", 20.0)
-                new_rid_1 = heap.update_row(rids[1], updated_row)
-                self.assertIsInstance(new_rid_1, RID)
+                same_rid = heap.update_row(rids[1], updated_row)
+                self.assertEqual(same_rid, rids[1])
 
+                # 2. 扩容更新删旧插新并返回新行ID
                 big_row = (0, "expanded-" + ("z" * 2400), 99.5)
                 moved_rid = heap.update_row(rids[0], big_row)
-                self.assertGreater(moved_rid.page_id, rids[0].page_id)
+                self.assertNotEqual(moved_rid, rids[0])
 
-                # 2. 逻辑删除与重复删除
+                # 3. 逻辑删除与重复删除
                 self.assertTrue(heap.delete_row(rids[2]))
                 self.assertFalse(heap.delete_row(rids[2]))
                 with self.assertRaises(DatabaseError):
                     heap.update_row(rids[2], (2, "deleted", 0.0))
 
-                # 3. 超出单页上限的行直接拦截
+                # 4. 超出单页上限的行直接拦截
                 too_large = (999, "b" * (MAX_RECORD_SIZE + 50), 0.0)
                 with self.assertRaises(DatabaseError):
                     heap.insert_row(too_large)
@@ -91,7 +92,7 @@ class TestTableHeapAndCatalog(unittest.TestCase):
                 self.assertEqual(sorted(heap.iter_rows()), sorted(expected_rows))
                 heap.flush()
 
-            reopened = TableHeap.open(self.schema, tdb_path)
+            reopened = TableHeap.load_from_file(self.schema, tdb_path)
             self.assertEqual(sorted(reopened.iter_rows()), sorted(expected_rows))
             reopened.drop()
             self.assertFalse(tdb_path.exists())

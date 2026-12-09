@@ -13,6 +13,7 @@ SLOT_SIZE = 4  # 槽位大小
 
 
 class Page:
+    """页面类"""
     def __init__(self, 
                 buffer: bytearray,
                 page_id: int,
