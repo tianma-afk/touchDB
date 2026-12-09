@@ -1,13 +1,12 @@
-"""行记录二进制编解码器（Row Binary Codec）。
+"""行记录二进制编解码器（小端序）。
 
-每条行记录统一采用小端序（`<`）编码为紧凑字节串：
-1. 空值位图（Null Bitmap）：占用 ceil(列数 / 8) 字节。
-   第 i 列为 None 时，将 bitmap[i // 8] 的第 (i % 8) 位置 1。
-2. 非空字段区：按 schema.columns 顺序依次写入各非空列的值：
-   - INTEGER: 8 字节有符号 64 位整数（`<q`）
-   - REAL:    8 字节 IEEE 754 双精度浮点数（`<d`）
-   - BOOLEAN: 1 字节布尔值（`<?`）
-   - TEXT:    4 字节 UTF-8 字节长度前缀（`<I`） + UTF-8 字节内容
+每条记录的字节格式：
+1. 空值位图（Null Bitmap）：占 ceil(列数 / 8) 字节，第 i 列为 None 时第 i 位置 1。
+2. 非空字段依次拼接：
+   - INTEGER: 8 字节有符号整数（<q）
+   - REAL:    8 字节双精度浮点（<d）
+   - BOOLEAN: 1 字节布尔值（<?）
+   - TEXT:    4 字节长度前缀（<I）+ UTF-8 字节
 """
 
 from __future__ import annotations
@@ -18,168 +17,103 @@ import struct
 from touchdb.catalog import Column, DataType, Row, TableSchema, Value
 from touchdb.errors import DatabaseError
 
-_INT64_MIN = -(1 << 63)
-_INT64_MAX = (1 << 63) - 1
-
-_INT64_STRUCT = struct.Struct("<q")
-_FLOAT64_STRUCT = struct.Struct("<d")
-_BOOL_STRUCT = struct.Struct("<?")
-_TEXT_LEN_STRUCT = struct.Struct("<I")
+_INT64 = struct.Struct("<q")
+_FLOAT64 = struct.Struct("<d")
+_BOOL = struct.Struct("<?")
+_UINT32 = struct.Struct("<I")
 
 
 def _encode_field(column: Column, value: Value) -> bytes:
-    """将单个非空字段值按列类型编码为小端序字节串。"""
+    """将单个非空字段编码为小端序字节串（调用前已通过 column.validate）。"""
     if column.data_type is DataType.INTEGER:
-        if isinstance(value, bool) or not isinstance(value, int):
+        try:
+            return _INT64.pack(value)
+        except struct.error as error:
             raise DatabaseError(
-                f"Column '{column.name}' expects INTEGER but got {type(value).__name__}"
-            )
-        if not (_INT64_MIN <= value <= _INT64_MAX):
-            raise DatabaseError(
-                f"INTEGER value {value} out of 64-bit signed range for column '{column.name}'"
-            )
-        return _INT64_STRUCT.pack(value)
-
+                f"INTEGER value {value} out of 64-bit range for '{column.name}'"
+            ) from error
     if column.data_type is DataType.REAL:
         try:
-            return _FLOAT64_STRUCT.pack(float(value))
+            return _FLOAT64.pack(float(value))
         except (OverflowError, struct.error, TypeError, ValueError) as error:
             raise DatabaseError(
-                f"Invalid REAL value {value!r} for column '{column.name}'"
+                f"Invalid REAL value {value!r} for '{column.name}'"
             ) from error
-
     if column.data_type is DataType.BOOLEAN:
-        if not isinstance(value, bool):
-            raise DatabaseError(
-                f"Column '{column.name}' expects BOOLEAN but got {type(value).__name__}"
-            )
-        return _BOOL_STRUCT.pack(value)
-
+        return _BOOL.pack(value)
     if column.data_type is DataType.TEXT:
-        if not isinstance(value, str):
-            raise DatabaseError(
-                f"Column '{column.name}' expects TEXT but got {type(value).__name__}"
-            )
-        text_bytes = value.encode("utf-8")
-        if len(text_bytes) > 0xFFFFFFFF:
-            raise DatabaseError(
-                f"TEXT value too large ({len(text_bytes)} bytes) for column '{column.name}'"
-            )
-        return _TEXT_LEN_STRUCT.pack(len(text_bytes)) + text_bytes
-
+        raw = value.encode("utf-8")
+        return _UINT32.pack(len(raw)) + raw
     raise DatabaseError(f"Unsupported data type: {column.data_type}")
 
 
-def _decode_field(
-    column: Column, payload: bytes | bytearray | memoryview, offset: int
-) -> tuple[Value, int]:
-    """从 payload[offset:] 解码单个非空字段，返回 (字段值, 新偏移)。"""
-    total_len = len(payload)
+def _unpack(fmt: struct.Struct, payload: bytes, offset: int, label: str) -> tuple[Value, int]:
+    """从 payload[offset:] 解包定长字段，长度不足时报错。"""
+    end = offset + fmt.size
+    if end > len(payload):
+        raise DatabaseError(f"Corrupted row payload: truncated {label}")
+    return fmt.unpack_from(payload, offset)[0], end
 
+
+def _decode_field(column: Column, payload: bytes, offset: int) -> tuple[Value, int]:
+    """从 payload[offset:] 解码单个非空字段，返回 (值, 下一个偏移)。"""
     if column.data_type is DataType.INTEGER:
-        end = offset + _INT64_STRUCT.size
-        if end > total_len:
-            raise DatabaseError(
-                f"Corrupted row payload: truncated INTEGER for column '{column.name}'"
-            )
-        return _INT64_STRUCT.unpack_from(payload, offset)[0], end
-
+        return _unpack(_INT64, payload, offset, f"INTEGER '{column.name}'")
     if column.data_type is DataType.REAL:
-        end = offset + _FLOAT64_STRUCT.size
-        if end > total_len:
-            raise DatabaseError(
-                f"Corrupted row payload: truncated REAL for column '{column.name}'"
-            )
-        return _FLOAT64_STRUCT.unpack_from(payload, offset)[0], end
-
+        return _unpack(_FLOAT64, payload, offset, f"REAL '{column.name}'")
     if column.data_type is DataType.BOOLEAN:
-        end = offset + _BOOL_STRUCT.size
-        if end > total_len:
-            raise DatabaseError(
-                f"Corrupted row payload: truncated BOOLEAN for column '{column.name}'"
-            )
-        raw_flag = payload[offset]
-        if raw_flag not in (0, 1):
-            raise DatabaseError(
-                f"Corrupted row payload: invalid BOOLEAN byte {raw_flag:#x} for column '{column.name}'"
-            )
-        return bool(raw_flag), end
-
+        if offset >= len(payload) or payload[offset] not in (0, 1):
+            raise DatabaseError(f"Corrupted row payload: invalid BOOLEAN '{column.name}'")
+        return bool(payload[offset]), offset + 1
     if column.data_type is DataType.TEXT:
-        len_end = offset + _TEXT_LEN_STRUCT.size
-        if len_end > total_len:
-            raise DatabaseError(
-                f"Corrupted row payload: truncated TEXT length for column '{column.name}'"
-            )
-        text_len = _TEXT_LEN_STRUCT.unpack_from(payload, offset)[0]
-        if text_len > total_len - len_end:
-            raise DatabaseError(
-                f"Corrupted row payload: truncated TEXT body for column '{column.name}'"
-            )
-        text_end = len_end + text_len
+        text_len, body_start = _unpack(_UINT32, payload, offset, f"TEXT length '{column.name}'")
+        body_end = body_start + text_len
+        if body_end > len(payload):
+            raise DatabaseError(f"Corrupted row payload: truncated TEXT '{column.name}'")
         try:
-            text_value = bytes(payload[len_end:text_end]).decode("utf-8")
+            return bytes(payload[body_start:body_end]).decode("utf-8"), body_end
         except UnicodeDecodeError as error:
-            raise DatabaseError(
-                f"Corrupted row payload: invalid UTF-8 in column '{column.name}'"
-            ) from error
-        return text_value, text_end
-
+            raise DatabaseError(f"Corrupted row payload: invalid UTF-8 '{column.name}'") from error
     raise DatabaseError(f"Unsupported data type: {column.data_type}")
 
 
 def encode_row(schema: TableSchema, row: Row) -> bytes:
-    """按表结构校验并将一行数据编码为二进制字节串。"""
-    if not isinstance(row, (tuple, list)):
+    """校验并将一行元组编码为紧凑字节串。"""
+    if not isinstance(row, (tuple, list)) or len(row) != len(schema.columns):
         raise DatabaseError(
-            f"Row for table '{schema.name}' must be a tuple or list, got {type(row).__name__}"
-        )
-    if len(row) != len(schema.columns):
-        raise DatabaseError(
-            f"Row for table '{schema.name}' expects {len(schema.columns)} column(s), got {len(row)}"
+            f"Row for table '{schema.name}' expects {len(schema.columns)} column(s)"
         )
 
-    # 空值位图位于行首：每 8 列占 1 字节，低位对应较小的列下标
-    bitmap_size = math.ceil(len(schema.columns) / 8)
-    null_bitmap = bytearray(bitmap_size)
-    encoded_fields: list[bytes] = []
-
-    for index, (column, value) in enumerate(zip(schema.columns, row)):
+    null_bitmap = bytearray(math.ceil(len(schema.columns) / 8))
+    parts: list[bytes] = []
+    for i, (column, value) in enumerate(zip(schema.columns, row)):
         column.validate(value)
         if value is None:
-            null_bitmap[index // 8] |= 1 << (index % 8)
-            continue
-        encoded_fields.append(_encode_field(column, value))
-
-    return bytes(null_bitmap) + b"".join(encoded_fields)
+            null_bitmap[i // 8] |= 1 << (i % 8)
+        else:
+            parts.append(_encode_field(column, value))
+    return bytes(null_bitmap) + b"".join(parts)
 
 
 def decode_row(schema: TableSchema, payload: bytes) -> Row:
-    """将二进制字节串按表结构解码为行元组，并在截断或越界时抛出 DatabaseError。"""
+    """按表结构将二进制字节串解码回行元组。"""
     if not isinstance(payload, (bytes, bytearray, memoryview)):
         raise DatabaseError("Row payload must be bytes-like")
 
     bitmap_size = math.ceil(len(schema.columns) / 8)
     if len(payload) < bitmap_size:
-        raise DatabaseError(
-            f"Corrupted row payload: expected at least {bitmap_size} byte(s) for null bitmap, got {len(payload)}"
-        )
+        raise DatabaseError("Corrupted row payload: truncated null bitmap")
 
     offset = bitmap_size
     values: list[Value] = []
-
-    for index, column in enumerate(schema.columns):
-        is_null = bool(payload[index // 8] & (1 << (index % 8)))
-        if is_null:
+    for i, column in enumerate(schema.columns):
+        if payload[i // 8] & (1 << (i % 8)):
             column.validate(None)
             values.append(None)
-            continue
-        value, offset = _decode_field(column, payload, offset)
-        values.append(value)
+        else:
+            value, offset = _decode_field(column, payload, offset)
+            values.append(value)
 
     if offset != len(payload):
-        raise DatabaseError(
-            f"Corrupted row payload: {len(payload) - offset} unexpected trailing byte(s)"
-        )
-
+        raise DatabaseError("Corrupted row payload: unexpected trailing bytes")
     return tuple(values)

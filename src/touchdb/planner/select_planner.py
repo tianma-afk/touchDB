@@ -1,4 +1,4 @@
-"""SELECT 的规划：把绑定结果拼成 Scan、Filter、Project 组成的算子树。"""
+"""SELECT 的规划"""
 
 from collections.abc import Iterable
 from dataclasses import dataclass

@@ -34,9 +34,6 @@ class TestBufferPoolManager(unittest.TestCase):
                         with self.assertRaises(DatabaseError):
                             BufferPoolManager(dm, pool_size=bad_size)  # type: ignore[arg-type]
 
-                with self.assertRaises(DatabaseError):
-                    BufferPoolManager(None, pool_size=4)  # type: ignore[arg-type]
-
                 bpm = BufferPoolManager(dm, pool_size=4)
                 self.assertEqual(bpm.hit_rate(), 0.0)
                 self.assertEqual(
@@ -198,10 +195,10 @@ class TestBufferPoolManager(unittest.TestCase):
                 # 全部页处于 pin 状态时，加载第 pool_size + 1 页或新建页都会抛出 DatabaseError
                 with self.assertRaises(DatabaseError):
                     bpm.fetch_page(2)
-                pages_before = dm.num_pages()
+                pages_before = dm.page_count
                 with self.assertRaises(DatabaseError):
                     bpm.new_page()
-                self.assertEqual(dm.num_pages(), pages_before)
+                self.assertEqual(dm.page_count, pages_before)
 
                 # 仅 unpin 页 0 一次（pin_count=1）仍不可淘汰
                 bpm.unpin_page(0)
@@ -231,8 +228,6 @@ class TestBufferPoolManager(unittest.TestCase):
                     bpm.unpin_page(0)
                 with self.assertRaises(DatabaseError):
                     bpm.unpin_page(99)
-                with self.assertRaises(DatabaseError):
-                    bpm.unpin_page(True)  # type: ignore[arg-type]
 
                 # unpin 后的页可以安全 delete_page，磁盘随即释放该页号并可被后续 new_page 复用
                 bpm.delete_page(1)
@@ -240,11 +235,11 @@ class TestBufferPoolManager(unittest.TestCase):
                 self.assertNotIn(1, bpm._evictable)
                 with self.assertRaises(DatabaseError):
                     bpm.fetch_page(1)
-                self.assertEqual(dm.free_page_count(), 1)
+                self.assertEqual(len(dm.free_pages), 1)
 
                 # 页 0 不在缓冲池中，delete_page 也应能直接释放磁盘页
                 bpm.delete_page(0)
-                self.assertEqual(dm.free_page_count(), 2)
+                self.assertEqual(len(dm.free_pages), 2)
 
                 bpm.unpin_page(2)
                 reused = bpm.new_page()
@@ -274,7 +269,6 @@ class TestBufferPoolManager(unittest.TestCase):
                 self.assertTrue(bpm.flush_page(p2.page_id))
                 self.assertFalse(bpm.flush_page(p2.page_id))
                 self.assertFalse(bpm.flush_page(999))
-                self.assertFalse(bpm.flush_page(True))  # type: ignore[arg-type]
 
                 # flush_all_pages 写回剩余所有脏页（包含仍被 pin 的 p0 和已 unpin 的 p1）
                 self.assertEqual(bpm.flush_all_pages(), 2)

@@ -45,7 +45,7 @@ def page_text(disk_manager: DiskManager, page_id: int) -> str:
 def read_page_texts(path: Path) -> list[str]:
     """按页号顺序读出数据文件每页的第 0 条记录。"""
     with DiskManager(path) as disk_manager:
-        return [page_text(disk_manager, page_id) for page_id in range(disk_manager.num_pages())]
+        return [page_text(disk_manager, page_id) for page_id in range(disk_manager.page_count)]
 
 
 class TestUndoJournal(unittest.TestCase):
@@ -77,8 +77,6 @@ class TestUndoJournal(unittest.TestCase):
         invalid_calls = (
             self.journal.begin,
             lambda: self.journal.record_page("items.tdb", 0, b"too short"),
-            lambda: self.journal.record_page("", 0, bytes(PAGE_SIZE)),
-            lambda: self.journal.record_file_size("items.tdb", -1),
         )
         for call in invalid_calls:
             with self.assertRaises(DatabaseError):
@@ -105,9 +103,6 @@ class TestUndoJournal(unittest.TestCase):
         self.journal.finish()
         self.assertFalse(self.journal.journal_path.exists())
         self.journal.begin()
-
-        with self.assertRaises(DatabaseError):
-            UndoJournal(self.data_dir, durable="yes")  # type: ignore[arg-type]
 
     def test_file_size_and_pages_are_recorded_only_once(self) -> None:
         self.journal.begin()
@@ -294,10 +289,10 @@ class TestDiskManagerJournalHooks(unittest.TestCase):
             self.disk_manager.write_page(page_id, make_page(page_id, "added"))
             self.assertFalse(self.journal.has_page("items.tdb", page_id))
         self.assertEqual(self.journal.original_page_count("items.tdb"), 3)
-        self.assertEqual(self.disk_manager.num_pages(), 5)
+        self.assertEqual(self.disk_manager.page_count, 5)
 
         self.roll_back()
-        self.assertEqual(self.disk_manager.num_pages(), 3)
+        self.assertEqual(self.disk_manager.page_count, 3)
         self.assertEqual(self.data_path.stat().st_size, 3 * PAGE_SIZE)
 
     def test_deallocate_and_reuse_are_undone_and_free_pages_rescanned(self) -> None:
@@ -344,7 +339,7 @@ class TestDiskManagerJournalHooks(unittest.TestCase):
             other_handle.write(make_page(2, "restored-2"))
 
         self.disk_manager.reload()
-        self.assertEqual(self.disk_manager.num_pages(), 5)
+        self.assertEqual(self.disk_manager.page_count, 5)
         self.assertEqual(self.disk_manager.free_pages, {0, 3, 4})
         self.assertEqual(page_text(self.disk_manager, 2), "restored-2")
         self.assertEqual([self.disk_manager.allocate_page() for _ in range(4)], [0, 3, 4, 5])

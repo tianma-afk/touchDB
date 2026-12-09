@@ -30,9 +30,9 @@ class TestDiskManager(unittest.TestCase):
             with DiskManager(db_path) as dm:
                 self.assertTrue(db_path.exists())
                 self.assertEqual(db_path.stat().st_size, 0)
-                self.assertEqual(dm.num_pages(), 0)
-                self.assertEqual(dm.free_page_count(), 0)
-                self.assertEqual(dm.active_page_count(), 0)
+                self.assertEqual(dm.page_count, 0)
+                self.assertEqual(len(dm.free_pages), 0)
+                self.assertEqual(dm.stats()["active_pages"], 0)
 
                 p0 = dm.allocate_page()
                 p1 = dm.allocate_page()
@@ -107,9 +107,9 @@ class TestDiskManager(unittest.TestCase):
                 # 先释放 2 再释放 1，验证释放后拦截读写与磁盘全零覆写
                 dm.deallocate_page(2)
                 dm.deallocate_page(1)
-                self.assertEqual(dm.num_pages(), 4)
-                self.assertEqual(dm.free_page_count(), 2)
-                self.assertEqual(dm.active_page_count(), 2)
+                self.assertEqual(dm.page_count, 4)
+                self.assertEqual(len(dm.free_pages), 2)
+                self.assertEqual(dm.stats()["active_pages"], 2)
                 self.assertEqual(dm.dealloc_count, 2)
 
                 with self.assertRaises(DatabaseError):
@@ -129,9 +129,9 @@ class TestDiskManager(unittest.TestCase):
 
             # 重启 DiskManager：自动扫描并恢复空闲页 1 和 2
             with DiskManager(db_path) as reopened:
-                self.assertEqual(reopened.num_pages(), 4)
-                self.assertEqual(reopened.free_page_count(), 2)
-                self.assertEqual(reopened.active_page_count(), 2)
+                self.assertEqual(reopened.page_count, 4)
+                self.assertEqual(len(reopened.free_pages), 2)
+                self.assertEqual(reopened.stats()["active_pages"], 2)
                 self.assertEqual(reopened.free_pages, {1, 2})
                 self.assertEqual(reopened.read_count, 0)
 
@@ -152,9 +152,9 @@ class TestDiskManager(unittest.TestCase):
                 reused_second = reopened.allocate_page()
                 grown_page = reopened.allocate_page()
                 self.assertEqual((reused_first, reused_second, grown_page), (1, 2, 4))
-                self.assertEqual(reopened.num_pages(), 5)
-                self.assertEqual(reopened.free_page_count(), 0)
-                self.assertEqual(reopened.active_page_count(), 5)
+                self.assertEqual(reopened.page_count, 5)
+                self.assertEqual(len(reopened.free_pages), 0)
+                self.assertEqual(reopened.stats()["active_pages"], 5)
 
                 reused_sp = SlottedPage.create(reused_first)
                 reused_sp.insert_record(b"reused-1")
@@ -179,7 +179,7 @@ class TestDiskManager(unittest.TestCase):
             db_path.write_bytes(b"\x00" * 16 + b"\xff" * (PAGE_SIZE - 16))
 
             with DiskManager(db_path) as dm:
-                self.assertEqual(dm.num_pages(), 1)
+                self.assertEqual(dm.page_count, 1)
                 self.assertEqual(dm.free_pages, {0})
                 reused = dm.allocate_page()
                 self.assertEqual(reused, 0)
