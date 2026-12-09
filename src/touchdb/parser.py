@@ -1,4 +1,4 @@
-"""SQLGlot owns SQL tokenization and parsing, not string splitting."""
+"""使用 SQLGlot 负责 SQL 词法与语法解析。"""
 
 import logging
 
@@ -18,14 +18,14 @@ def parse_sql(sql: str) -> exp.Expression:
         statements = [statement for statement in sqlglot.parse(sql, read="sqlite")
                       if statement is not None]
     except SqlglotError as error:
-        raise DatabaseError(f"Invalid SQL: {error}") from error
+        raise DatabaseError(f"无效的 SQL 语法: {error}") from error
     if len(statements) != 1:
-        raise DatabaseError("Please execute exactly one SQL statement at a time")
+        raise DatabaseError("每次只能执行一条 SQL 语句")
     return statements[0]
 
 
 def is_complete(sql: str) -> bool:
-    """A semicolon inside a string or comment does not end REPL input."""
+    """判断输入是否构成完整 SQL（字符串或注释内的分号不会提前结束 REPL 输入）。"""
     try:
         tokens = Tokenizer(dialect="sqlite").tokenize(sql)
     except SqlglotError:
@@ -34,7 +34,7 @@ def is_complete(sql: str) -> bool:
 
 
 def check_arguments(node: exp.Expression, allowed: set[str]) -> None:
-    """Reject unsupported clauses instead of silently ignoring them."""
+    """严格校验节点参数，遇到未支持的子句时立即报错而非静默忽略。"""
     for key, value in node.args.items():
         if value is not None and value is not False and value != [] and key not in allowed:
-            raise DatabaseError(f"Unsupported SQL option: {key}")
+            raise DatabaseError(f"不支持的 SQL 子句或选项: {key}")

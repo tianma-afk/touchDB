@@ -1,9 +1,9 @@
-"""4KB 定长槽页（Slotted Page / NSM 布局）。
+"""4KB 定长槽页（Slotted Page）。
 
-页内结构（共 4096 字节）：
-- [0..16)          页头：page_id, next_page_id, slot_count, free_space_offset, live_count, flags
-- [16..16+4*n)     槽位数组（向高地址增长）：每项 4 字节 (offset, length)，(0, 0) 表示空槽
-- 中间             连续空闲空间
+页内布局（共 4096 字节）：
+- [0..8)              页头：page_id(uint32), slot_count(uint16), free_space_offset(uint16)
+- [8..8+4*n)          槽位数组（向高地址增长）：每项 4 字节 (offset, length)，(0, 0) 表示空槽
+- 中间                连续空闲空间
 - [free_offset..4096) 记录数据区（从页尾向低地址逆向增长）
 """
 
@@ -15,13 +15,11 @@ import struct
 from touchdb.errors import DatabaseError
 
 PAGE_SIZE = 4096
-INVALID_PAGE_ID = 0xFFFFFFFF
-
-HEADER_FORMAT = "<IIHHHH"
-HEADER_SIZE = struct.calcsize(HEADER_FORMAT)  # 16 字节
+HEADER_FORMAT = "<IHH"
+HEADER_SIZE = struct.calcsize(HEADER_FORMAT)  # 8 字节
 SLOT_FORMAT = "<HH"
 SLOT_SIZE = struct.calcsize(SLOT_FORMAT)  # 4 字节
-MAX_RECORD_SIZE = PAGE_SIZE - HEADER_SIZE - SLOT_SIZE  # 4076 字节
+MAX_RECORD_SIZE = PAGE_SIZE - HEADER_SIZE - SLOT_SIZE  # 4084 字节
 
 _HEADER = struct.Struct(HEADER_FORMAT)
 _SLOT = struct.Struct(SLOT_FORMAT)
@@ -34,81 +32,51 @@ class SlottedPage:
         self,
         buffer: bytearray,
         page_id: int,
-        next_page_id: int,
         slot_count: int,
         free_space_offset: int,
-        live_count: int,
-        flags: int = 0,
     ) -> None:
         self._buffer = buffer
         self.page_id = page_id
-        self._next_page_id = next_page_id
         self.slot_count = slot_count
         self.free_space_offset = free_space_offset
-        self.live_count = live_count
-        self.flags = flags
 
     @classmethod
-    def create(
-        cls, page_id: int, next_page_id: int = INVALID_PAGE_ID, flags: int = 0
-    ) -> SlottedPage:
+    def create(cls, page_id: int) -> SlottedPage:
         """创建空白 4KB 槽页并写入初始页头。"""
-        if isinstance(page_id, bool) or not isinstance(page_id, int) or not (0 <= page_id < INVALID_PAGE_ID):
-            raise DatabaseError(f"Invalid page_id: {page_id!r}")
-        if isinstance(next_page_id, bool) or not isinstance(next_page_id, int) or not (0 <= next_page_id <= INVALID_PAGE_ID):
-            raise DatabaseError(f"Invalid next_page_id: {next_page_id!r}")
-
-        page = cls(bytearray(PAGE_SIZE), page_id, next_page_id, 0, PAGE_SIZE, 0, flags)
+        if isinstance(page_id, bool) or not isinstance(page_id, int) or not (0 <= page_id <= 0xFFFFFFFF):
+            raise DatabaseError(f"无效的页号: {page_id!r}")
+        page = cls(bytearray(PAGE_SIZE), page_id, 0, PAGE_SIZE)
         page._sync_header()
         return page
 
     @classmethod
     def from_bytes(cls, raw_bytes: bytes | bytearray) -> SlottedPage:
-        """从 4096 字节原始页数据反序列化，并做基本页头与槽位边界校验。"""
+        """从 4096 字节原始页数据反序列化，并校验页头与槽位边界。"""
         if not isinstance(raw_bytes, (bytes, bytearray, memoryview)) or len(raw_bytes) != PAGE_SIZE:
-            raise DatabaseError(f"SlottedPage requires exactly {PAGE_SIZE} bytes")
+            raise DatabaseError(f"槽页数据必须严格为 {PAGE_SIZE} 字节")
 
         buffer = bytearray(raw_bytes)
-        page_id, next_page_id, slot_count, free_offset, live_count, flags = _HEADER.unpack_from(buffer, 0)
+        page_id, slot_count, free_offset = _HEADER.unpack_from(buffer, 0)
         slot_array_end = HEADER_SIZE + slot_count * SLOT_SIZE
-        if free_offset > PAGE_SIZE or slot_array_end > free_offset or live_count > slot_count:
-            raise DatabaseError("Corrupted slotted page header")
+        if free_offset > PAGE_SIZE or slot_array_end > free_offset:
+            raise DatabaseError("槽页页头已损坏")
 
-        actual_live = 0
         for slot_id in range(slot_count):
             offset, length = _SLOT.unpack_from(buffer, HEADER_SIZE + slot_id * SLOT_SIZE)
             if length == 0:
                 if offset != 0:
-                    raise DatabaseError(f"Corrupted empty slot {slot_id}")
+                    raise DatabaseError(f"空槽位 {slot_id} 数据已损坏")
                 continue
             if offset < free_offset or offset + length > PAGE_SIZE:
-                raise DatabaseError(f"Corrupted slot {slot_id}: out of bounds")
-            actual_live += 1
-        if actual_live != live_count:
-            raise DatabaseError("Corrupted slotted page: live_count mismatch")
+                raise DatabaseError(f"槽位 {slot_id} 偏移越界")
 
-        return cls(buffer, page_id, next_page_id, slot_count, free_offset, live_count, flags)
+        return cls(buffer, page_id, slot_count, free_offset)
 
     def to_bytes(self) -> bytes:
         return bytes(self._buffer)
 
-    @property
-    def next_page_id(self) -> int:
-        return self._next_page_id
-
-    @next_page_id.setter
-    def next_page_id(self, value: int) -> None:
-        if isinstance(value, bool) or not isinstance(value, int) or not (0 <= value <= INVALID_PAGE_ID):
-            raise DatabaseError(f"Invalid next_page_id: {value!r}")
-        self._next_page_id = value
-        self._sync_header()
-
     def _sync_header(self) -> None:
-        _HEADER.pack_into(
-            self._buffer, 0,
-            self.page_id, self._next_page_id, self.slot_count,
-            self.free_space_offset, self.live_count, self.flags,
-        )
+        _HEADER.pack_into(self._buffer, 0, self.page_id, self.slot_count, self.free_space_offset)
 
     def _read_slot(self, slot_id: int) -> tuple[int, int]:
         return _SLOT.unpack_from(self._buffer, HEADER_SIZE + slot_id * SLOT_SIZE)
@@ -118,25 +86,23 @@ class SlottedPage:
 
     def _check_slot_id(self, slot_id: int) -> None:
         if isinstance(slot_id, bool) or not isinstance(slot_id, int) or not (0 <= slot_id < self.slot_count):
-            raise DatabaseError(f"Slot ID {slot_id!r} out of range [0, {self.slot_count})")
+            raise DatabaseError(f"槽位号 {slot_id!r} 超出范围 [0, {self.slot_count})")
 
     def _check_record(self, record: bytes) -> int:
         if not isinstance(record, (bytes, bytearray, memoryview)):
-            raise DatabaseError("Record must be bytes-like")
+            raise DatabaseError("记录内容必须是字节类型")
         if len(record) == 0 or len(record) > MAX_RECORD_SIZE:
-            raise DatabaseError(f"Invalid record size {len(record)} (must be 1..{MAX_RECORD_SIZE})")
+            raise DatabaseError(f"无效的记录长度 {len(record)}（必须在 1..{MAX_RECORD_SIZE} 字节之间）")
         return len(record)
-
-    def _live_data_bytes(self) -> int:
-        return sum(self._read_slot(i)[1] for i in range(self.slot_count))
 
     def contiguous_free_space(self) -> int:
         """槽数组末尾到数据区起点之间的连续空闲字节数。"""
         return self.free_space_offset - (HEADER_SIZE + self.slot_count * SLOT_SIZE)
 
     def total_free_space(self) -> int:
-        """包含已删除记录碎片在内的总空闲字节数（碎片整理后可用空间）。"""
-        return PAGE_SIZE - (HEADER_SIZE + self.slot_count * SLOT_SIZE) - self._live_data_bytes()
+        """包含已删除记录碎片在内的总空闲字节数（整理后可用空间）。"""
+        live_bytes = sum(self._read_slot(i)[1] for i in range(self.slot_count))
+        return PAGE_SIZE - (HEADER_SIZE + self.slot_count * SLOT_SIZE) - live_bytes
 
     def insert_record(self, record: bytes) -> int | None:
         """插入记录并返回 slot_id；优先复用空槽，连续空间不够时先碎片整理，页满返回 None。"""
@@ -158,7 +124,6 @@ class SlottedPage:
             self.slot_count += 1
 
         self._write_slot(slot_id, self.free_space_offset, record_len)
-        self.live_count += 1
         self._sync_header()
         return slot_id
 
@@ -176,39 +141,21 @@ class SlottedPage:
             return False
         self._write_slot(slot_id, 0, 0)
         self._buffer[offset : offset + length] = b"\x00" * length
-        self.live_count -= 1
-        self._sync_header()
         return True
 
     def update_record(self, slot_id: int, new_record: bytes) -> bool:
-        """更新记录并保持 slot_id 不变：能原地写就原地写，否则页内搬迁/整理；放不下返回 False。"""
+        """原地更新记录：新记录不长于旧记录时原地覆写并返回 True，否则返回 False 交由上层删旧插新。"""
         self._check_slot_id(slot_id)
         new_len = self._check_record(new_record)
         old_offset, old_len = self._read_slot(slot_id)
         if old_len == 0:
-            raise DatabaseError(f"Slot {slot_id} is deleted and cannot be updated")
-
-        # 情况 1：新记录不长于旧记录，直接原地覆写
-        if new_len <= old_len:
-            self._buffer[old_offset : old_offset + new_len] = new_record
-            self._buffer[old_offset + new_len : old_offset + old_len] = b"\x00" * (old_len - new_len)
-            self._write_slot(slot_id, old_offset, new_len)
-            return True
-
-        # 情况 2：即使回收旧记录空间并整理碎片仍然放不下，交由上层迁移到其他页
-        if new_len > self.total_free_space() + old_len:
+            raise DatabaseError(f"槽位 {slot_id} 已被删除，无法更新")
+        if new_len > old_len:
             return False
 
-        # 情况 3：页内放得下，先释放旧记录，必要时整理碎片，再从空闲区末尾分配新位置
-        self._buffer[old_offset : old_offset + old_len] = b"\x00" * old_len
-        self._write_slot(slot_id, 0, 0)
-        if self.contiguous_free_space() < new_len:
-            self.compact()
-
-        self.free_space_offset -= new_len
-        self._buffer[self.free_space_offset : self.free_space_offset + new_len] = new_record
-        self._write_slot(slot_id, self.free_space_offset, new_len)
-        self._sync_header()
+        self._buffer[old_offset : old_offset + new_len] = new_record
+        self._buffer[old_offset + new_len : old_offset + old_len] = b"\x00" * (old_len - new_len)
+        self._write_slot(slot_id, old_offset, new_len)
         return True
 
     def compact(self) -> None:
@@ -230,23 +177,3 @@ class SlottedPage:
             offset, length = self._read_slot(slot_id)
             if length > 0:
                 yield slot_id, bytes(self._buffer[offset : offset + length])
-
-    def page_stats(self) -> dict[str, int | float]:
-        """返回当前页的空间使用统计。"""
-        live_bytes = self._live_data_bytes()
-        free_bytes = self.total_free_space()
-        contiguous = self.contiguous_free_space()
-        used_bytes = PAGE_SIZE - free_bytes
-        return {
-            "page_id": self.page_id,
-            "next_page_id": self._next_page_id,
-            "slot_count": self.slot_count,
-            "live_count": self.live_count,
-            "free_space_offset": self.free_space_offset,
-            "used_bytes": used_bytes,
-            "free_bytes": free_bytes,
-            "contiguous_free_bytes": contiguous,
-            "fragment_bytes": free_bytes - contiguous,
-            "live_data_bytes": live_bytes,
-            "utilization": round(used_bytes / PAGE_SIZE, 4),
-        }

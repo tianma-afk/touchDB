@@ -37,7 +37,7 @@ class Scope:
         table_alias = alias or schema.name
         for table in self.tables:
             if table.alias.lower() == table_alias.lower():
-                raise DatabaseError(f"Duplicate table alias '{table_alias}'")
+                raise DatabaseError(f"重复的表别名 '{table_alias}'")
         new_table = ScopeTable(alias=table_alias, schema=schema, offset=self.width)
         return Scope(tables=self.tables + (new_table,))
 
@@ -51,9 +51,9 @@ class Scope:
 
         if not matched_indexes:
             full_name = f"{table_name}.{column_name}" if table_name else column_name
-            raise DatabaseError(f"Unknown column '{full_name}'")
+            raise DatabaseError(f"未知列名 '{full_name}'")
         if len(matched_indexes) > 1:
-            raise DatabaseError(f"Ambiguous column name '{column_name}'")
+            raise DatabaseError(f"列名 '{column_name}' 存在歧义")
         return matched_indexes[0]
 
     def expand_star(
@@ -77,7 +77,7 @@ class Scope:
         for table in self.tables:
             if table.alias.lower() == table_name.lower():
                 return (table,)
-        raise DatabaseError(f"Unknown table '{table_name}'")
+        raise DatabaseError(f"未知表名 '{table_name}'")
 
 
 def _find_column_position(schema: TableSchema, column_name: str) -> int | None:

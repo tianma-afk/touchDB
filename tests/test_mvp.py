@@ -1,4 +1,4 @@
-"""End-to-end MVP tests for TouchDB."""
+"""TouchDB 端到端核心功能与命令行测试。"""
 
 from contextlib import redirect_stderr, redirect_stdout
 import io
@@ -192,7 +192,7 @@ class TestDatabaseMVP(unittest.TestCase):
             self.assertIn("name", select_output)
             self.assertIn("Alice", select_output)
             self.assertIn("NULL", select_output)
-            self.assertIn("(2 rows)", select_output)
+            self.assertIn("(共 2 行)", select_output)
 
             # 验证 REPL：多行输入、报错不退出、.quit 正常退出
             repl_stdout = io.StringIO()
@@ -212,8 +212,8 @@ class TestDatabaseMVP(unittest.TestCase):
 
             self.assertEqual(repl_code, 0)
             self.assertIn("Alice", repl_stdout.getvalue())
-            self.assertIn("(1 row)", repl_stdout.getvalue())
-            self.assertIn("Error:", repl_stderr.getvalue())
+            self.assertIn("(共 1 行)", repl_stdout.getvalue())
+            self.assertIn("错误:", repl_stderr.getvalue())
 
             # 验证字符串内含分号时的多行续行，以及 .exit / EOFError / KeyboardInterrupt 退出
             with (
@@ -247,4 +247,4 @@ class TestDatabaseMVP(unittest.TestCase):
             # 空结果集格式化检查
             empty_table = format_result(QueryResult(columns=("id",), rows=[]))
             self.assertIn("id", empty_table)
-            self.assertIn("(0 rows)", empty_table)
+            self.assertIn("(共 0 行)", empty_table)

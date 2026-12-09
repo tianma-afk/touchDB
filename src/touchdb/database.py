@@ -1,4 +1,4 @@
-"""Database engine coordinating parsing, binding, storage, and execution."""
+"""数据库执行主控模块，协调 SQL 解析、语义绑定、存储与算子流水线。"""
 
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,10 +68,10 @@ class Database:
         if if_not_exists and self.storage.has_table(schema.name):
             existing = self.storage.get_table(schema.name)
             return QueryResult(
-                message=f"Table '{existing.schema.name}' already exists; skipped."
+                message=f"表 '{existing.schema.name}' 已存在，已跳过。"
             )
         self.storage.create_table(schema)
-        return QueryResult(message=f"Created table '{schema.name}'.")
+        return QueryResult(message=f"已创建表 '{schema.name}'。")
 
     def _execute_drop(self, statement: exp.Drop) -> QueryResult:
         bound = bind_drop_table(statement)
@@ -79,9 +79,9 @@ class Database:
             bound.table_name, if_exists=bound.if_exists
         )
         if dropped:
-            return QueryResult(message=f"Dropped table '{bound.table_name}'.")
+            return QueryResult(message=f"已删除表 '{bound.table_name}'。")
         return QueryResult(
-            message=f"Table '{bound.table_name}' does not exist; skipped."
+            message=f"表 '{bound.table_name}' 不存在，已跳过。"
         )
 
     def _execute_show(self, statement: exp.Show | exp.Command) -> QueryResult:
@@ -127,7 +127,7 @@ class Database:
 
         inserted_count = len(bound.rows)
         return QueryResult(
-            message=f"Inserted {inserted_count} row(s) into '{bound.table_name}'.",
+            message=f"已向表 '{bound.table_name}' 插入 {inserted_count} 行。",
             affected_rows=inserted_count,
         )
 
@@ -168,7 +168,7 @@ class Database:
             encoded = encode_row(schema, new_row)
             if len(encoded) > MAX_RECORD_SIZE:
                 raise DatabaseError(
-                    f"Record size {len(encoded)} exceeds max page record size {MAX_RECORD_SIZE}"
+                    f"记录长度 {len(encoded)} 字节超出单页最大记录限制 {MAX_RECORD_SIZE} 字节"
                 )
             planned_updates.append((rid, row, new_row))
 
@@ -197,7 +197,7 @@ class Database:
         updated_count = len(planned_updates)
 
         return QueryResult(
-            message=f"Updated {updated_count} row(s) in '{bound.table_name}'.",
+            message=f"已在表 '{bound.table_name}' 中更新 {updated_count} 行。",
             affected_rows=updated_count,
         )
 
@@ -241,7 +241,7 @@ class Database:
         deleted_count = len(targets)
 
         return QueryResult(
-            message=f"Deleted {deleted_count} row(s) from '{bound.table_name}'.",
+            message=f"已从表 '{bound.table_name}' 删除 {deleted_count} 行。",
             affected_rows=deleted_count,
         )
 

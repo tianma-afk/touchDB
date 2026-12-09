@@ -145,31 +145,31 @@ def bind_create_table(statement: exp.Create) -> tuple[TableSchema, bool]:
     """绑定 CREATE TABLE，返回 (表结构, 是否启用 IF NOT EXISTS)。"""
     check_arguments(statement, {"this", "kind", "exists"})
     if statement.args.get("kind") != "TABLE":
-        raise DatabaseError("Only CREATE TABLE is supported")
+        raise DatabaseError("仅支持 CREATE TABLE 语句")
 
     schema_node = statement.this
     if not isinstance(schema_node, exp.Schema):
-        raise DatabaseError("Table definition is required")
+        raise DatabaseError("缺少表结构定义")
     check_arguments(schema_node, {"this", "expressions"})
     table_name = extract_table_name(statement)
 
     columns: list[Column] = []
     for col_def in schema_node.expressions:
         if not isinstance(col_def, exp.ColumnDef):
-            raise DatabaseError("Unsupported table element")
+            raise DatabaseError("不支持的表定义元素")
         check_arguments(col_def, {"this", "kind", "constraints"})
 
         name = col_def.name
         kind = col_def.args.get("kind")
         if not isinstance(kind, exp.DataType) or kind.this not in _TYPE_MAP:
-            raise DatabaseError(f"Unsupported data type for column '{name}': {kind}")
+            raise DatabaseError(f"列 '{name}' 的数据类型不受支持: {kind}")
 
         nullable = True
         for constraint in col_def.args.get("constraints") or []:
             if isinstance(constraint.kind, exp.NotNullColumnConstraint):
                 nullable = False
             else:
-                raise DatabaseError(f"Unsupported constraint on column '{name}'")
+                raise DatabaseError(f"列 '{name}' 包含不支持的约束")
         columns.append(Column(name=name, data_type=_TYPE_MAP[kind.this], nullable=nullable))
 
     return TableSchema(name=table_name, columns=tuple(columns)), bool(statement.args.get("exists"))
@@ -178,7 +178,7 @@ def bind_create_table(statement: exp.Create) -> tuple[TableSchema, bool]:
 def bind_drop_table(statement: exp.Drop) -> BoundDropTable:
     check_arguments(statement, {"this", "kind", "exists"})
     if statement.args.get("kind") != "TABLE":
-        raise DatabaseError("Only DROP TABLE is supported")
+        raise DatabaseError("仅支持 DROP TABLE 语句")
     return BoundDropTable(table_name=extract_table_name(statement), if_exists=bool(statement.args.get("exists")))
 
 

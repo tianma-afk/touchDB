@@ -57,12 +57,12 @@ class TestScopeConstruction(unittest.TestCase):
         scope = Scope.of_table(STUDENTS, "s")
         for duplicate_alias in ["s", "S"]:
             with self.subTest(alias=duplicate_alias):
-                with self.assertRaisesRegex(DatabaseError, "Duplicate table alias"):
+                with self.assertRaisesRegex(DatabaseError, "重复的表别名"):
                     scope.with_table(CLASSES, duplicate_alias)
 
     def test_same_table_twice_without_alias_is_rejected(self) -> None:
         scope = Scope.of_table(STUDENTS)
-        with self.assertRaisesRegex(DatabaseError, "Duplicate table alias 'Students'"):
+        with self.assertRaisesRegex(DatabaseError, "重复的表别名 'Students'"):
             scope.with_table(STUDENTS)
 
 
@@ -90,15 +90,15 @@ class TestResolveColumn(unittest.TestCase):
         self.assertEqual(scope.resolve_column("students", "Name"), 1)
 
     def test_alias_hides_real_table_name(self) -> None:
-        with self.assertRaisesRegex(DatabaseError, "Unknown table 'Students'"):
+        with self.assertRaisesRegex(DatabaseError, "未知表名 'Students'"):
             self.single_scope.resolve_column("Students", "Name")
 
     def test_unknown_table_and_unknown_column(self) -> None:
-        with self.assertRaisesRegex(DatabaseError, "Unknown table 'x'"):
+        with self.assertRaisesRegex(DatabaseError, "未知表名 'x'"):
             self.single_scope.resolve_column("x", "Name")
-        with self.assertRaisesRegex(DatabaseError, "Unknown column 'Missing'"):
+        with self.assertRaisesRegex(DatabaseError, "未知列名 'Missing'"):
             self.single_scope.resolve_column(None, "Missing")
-        with self.assertRaisesRegex(DatabaseError, "Unknown column 's.Missing'"):
+        with self.assertRaisesRegex(DatabaseError, "未知列名 's.Missing'"):
             self.single_scope.resolve_column("s", "Missing")
 
     def test_unqualified_column_is_found_in_either_table(self) -> None:
@@ -110,17 +110,17 @@ class TestResolveColumn(unittest.TestCase):
         self.assertEqual(self.joined_scope.resolve_column("c", "Id"), 3)
 
     def test_ambiguous_unqualified_column(self) -> None:
-        with self.assertRaisesRegex(DatabaseError, "Ambiguous column name 'Id'"):
+        with self.assertRaisesRegex(DatabaseError, "列名 'Id' 存在歧义"):
             self.joined_scope.resolve_column(None, "Id")
 
     def test_column_missing_from_the_named_table(self) -> None:
-        with self.assertRaisesRegex(DatabaseError, "Unknown column 'c.Name'"):
+        with self.assertRaisesRegex(DatabaseError, "未知列名 'c.Name'"):
             self.joined_scope.resolve_column("c", "Name")
 
     def test_self_join_needs_a_qualifier(self) -> None:
         scope = Scope.of_table(STUDENTS, "a").with_table(STUDENTS, "b")
         self.assertEqual(scope.resolve_column("b", "Name"), 4)
-        with self.assertRaisesRegex(DatabaseError, "Ambiguous column name 'Name'"):
+        with self.assertRaisesRegex(DatabaseError, "列名 'Name' 存在歧义"):
             scope.resolve_column(None, "Name")
 
 
@@ -143,7 +143,7 @@ class TestExpandStar(unittest.TestCase):
         self.assertTrue(all(table.alias == "c" for table, _ in expanded))
 
     def test_qualified_star_with_unknown_table(self) -> None:
-        with self.assertRaisesRegex(DatabaseError, "Unknown table 'x'"):
+        with self.assertRaisesRegex(DatabaseError, "未知表名 'x'"):
             self.scope.expand_star("x")
 
     def test_column_at_returns_the_column_definition(self) -> None:
@@ -160,7 +160,7 @@ class TestTableSchemaResolveColumn(unittest.TestCase):
         self.assertEqual(STUDENTS.resolve_column("STUDENTS", "Name"), 1)
 
     def test_other_table_name_is_an_unknown_table(self) -> None:
-        with self.assertRaisesRegex(DatabaseError, "Unknown table 'other'"):
+        with self.assertRaisesRegex(DatabaseError, "未知表名 'other'"):
             STUDENTS.resolve_column("other", "Name")
 
     def test_unknown_column(self) -> None:
@@ -183,8 +183,8 @@ class TestCompileExpressionWithResolvers(unittest.TestCase):
     def test_scope_errors_surface_while_compiling(self) -> None:
         scope = Scope.of_table(STUDENTS, "s")
         for text, message in [
-            ("Students.Id", "Unknown table"),
-            ("Missing", "Unknown column"),
+            ("Students.Id", "未知表名"),
+            ("Missing", "未知列名"),
         ]:
             with self.subTest(sql=text):
                 with self.assertRaisesRegex(DatabaseError, message):
@@ -193,7 +193,7 @@ class TestCompileExpressionWithResolvers(unittest.TestCase):
     def test_table_schema_still_works_as_a_resolver(self) -> None:
         evaluator = self.compile_sql("students.name", STUDENTS)
         self.assertEqual(evaluator((1, "Ann", 7)), "Ann")
-        with self.assertRaisesRegex(DatabaseError, "Unknown table 'other'"):
+        with self.assertRaisesRegex(DatabaseError, "未知表名 'other'"):
             self.compile_sql("other.name", STUDENTS)
 
     def test_database_prefix_is_still_rejected(self) -> None:

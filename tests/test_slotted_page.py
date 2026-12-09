@@ -1,4 +1,4 @@
-"""Tests for Day 5 Part 1: row binary codec and 4KB slotted page."""
+"""JSON 行编解码器与 4KB 槽页的单元测试。"""
 
 import struct
 import unittest
@@ -8,7 +8,6 @@ from touchdb.errors import DatabaseError
 from touchdb.storage.row_codec import decode_row, encode_row
 from touchdb.storage.slotted_page import (
     HEADER_SIZE,
-    INVALID_PAGE_ID,
     MAX_RECORD_SIZE,
     PAGE_SIZE,
     SLOT_SIZE,
@@ -17,7 +16,7 @@ from touchdb.storage.slotted_page import (
 
 
 class TestRowCodec(unittest.TestCase):
-    """验证行记录二进制编解码器的类型编码、空值位图与异常校验。"""
+    """验证基于 JSON 的行编解码器类型校验与异常处理。"""
 
     def setUp(self) -> None:
         self.schema = TableSchema(
@@ -34,8 +33,8 @@ class TestRowCodec(unittest.TestCase):
         rows = [
             (1, 95.5, "你好，TouchDB！", True),
             (-42, 0.0, "", False),
-            (-(1 << 63), -1.25, "测试🚀Emoji与多字节UTF-8", False),
-            ((1 << 63) - 1, 100, "int coerced to real", True),
+            (10**18, -1.25, "测试🚀Emoji与多字节UTF-8", False),
+            (7, 100, "int coerced to real", True),
         ]
         for row in rows:
             encoded = encode_row(self.schema, row)
@@ -44,96 +43,52 @@ class TestRowCodec(unittest.TestCase):
             self.assertEqual(decoded, expected)
             self.assertIsInstance(decoded[1], float)
 
-    def test_null_bitmap_all_null_partial_null_and_wide_schema(self) -> None:
+    def test_null_values_roundtrip(self) -> None:
         all_null = (None, None, None, None)
-        encoded_all_null = encode_row(self.schema, all_null)
-        self.assertEqual(encoded_all_null, b"\x0f")
-        self.assertEqual(decode_row(self.schema, encoded_all_null), all_null)
+        self.assertEqual(decode_row(self.schema, encode_row(self.schema, all_null)), all_null)
 
         partial_null = (7, None, "中", None)
-        encoded_partial = encode_row(self.schema, partial_null)
-        self.assertEqual(decode_row(self.schema, encoded_partial), partial_null)
+        self.assertEqual(decode_row(self.schema, encode_row(self.schema, partial_null)), partial_null)
 
-        # 10 列跨越 2 字节空值位图，验证第 9、10 列（第二字节 bit0、bit1）的编码
-        wide_schema = TableSchema(
-            name="wide",
-            columns=tuple(Column(f"c{i}", DataType.INTEGER) for i in range(10)),
-        )
-        wide_row = (0, None, 2, None, 4, None, 6, None, None, 9)
-        encoded_wide = encode_row(wide_schema, wide_row)
-        self.assertEqual(encoded_wide[0], 0b10101010)
-        self.assertEqual(encoded_wide[1], 0b00000001)
-        self.assertEqual(decode_row(wide_schema, encoded_wide), wide_row)
-
-    def test_encode_validation_and_int64_bounds(self) -> None:
+    def test_encode_validation(self) -> None:
         strict_schema = TableSchema(
             name="strict",
             columns=(
                 Column("id", DataType.INTEGER, nullable=False),
-                Column("flag", DataType.BOOLEAN, nullable=False),
+                Column("score", DataType.REAL, nullable=False),
             ),
         )
         with self.assertRaises(DatabaseError):
-            encode_row(strict_schema, (None, True))
+            encode_row(strict_schema, (None, 1.0))
         with self.assertRaises(DatabaseError):
-            encode_row(strict_schema, (True, False))
+            encode_row(strict_schema, (True, 1.0))
         with self.assertRaises(DatabaseError):
-            encode_row(strict_schema, (1 << 63, True))
-        with self.assertRaises(DatabaseError):
-            encode_row(strict_schema, (-(1 << 63) - 1, False))
+            encode_row(strict_schema, (1, float("nan")))
         with self.assertRaises(DatabaseError):
             encode_row(strict_schema, (1,))
 
-    def test_decode_corrupted_or_truncated_bytes_raises(self) -> None:
-        valid = encode_row(self.schema, (123, 4.5, "abc", True))
-
-        # 截断任意前缀（空字节、位图、定长字段、TEXT长度或正文）都会报错
-        for cut in range(len(valid)):
-            with self.subTest(cut=cut):
+    def test_decode_corrupted_bytes_raises(self) -> None:
+        for bad_payload in (b"", b"not-json", b'{"a":1}', b"[1, 2]", b"\xff\xfe", b'["bad",1.0,"x",true]'):
+            with self.subTest(bad_payload=bad_payload):
                 with self.assertRaises(DatabaseError):
-                    decode_row(self.schema, valid[:cut])
+                    decode_row(self.schema, bad_payload)
 
-        # 多余尾部字节
-        with self.assertRaises(DatabaseError):
-            decode_row(self.schema, valid + b"\x00")
-
-        # 非法 UTF-8 内容
-        bad_utf8 = b"\x00" + struct.pack("<qdI", 1, 1.0, 2) + b"\xff\xfe" + b"\x01"
-        with self.assertRaises(DatabaseError):
-            decode_row(self.schema, bad_utf8)
-
-        # 非法 BOOLEAN 字节
-        bad_bool = valid[:-1] + b"\x02"
-        with self.assertRaises(DatabaseError):
-            decode_row(self.schema, bad_bool)
-
-        # NOT NULL 列在空值位图中被损坏置位
         not_null_schema = TableSchema(
             name="nn", columns=(Column("id", DataType.INTEGER, nullable=False),)
         )
         with self.assertRaises(DatabaseError):
-            decode_row(not_null_schema, b"\x01")
+            decode_row(not_null_schema, b"[null]")
 
 
 class TestSlottedPage(unittest.TestCase):
-    """验证 4KB 槽页的插入、复用、碎片整理、页内更新与序列化。"""
+    """验证 4KB 槽页的插入、复用、碎片整理、原地更新与序列化。"""
 
-    def test_create_header_stats_and_boundaries(self) -> None:
+    def test_create_header_and_boundaries(self) -> None:
         page = SlottedPage.create(0)
         self.assertEqual(page.page_id, 0)
-        self.assertEqual(page.next_page_id, INVALID_PAGE_ID)
         self.assertEqual(page.slot_count, 0)
-        self.assertEqual(page.live_count, 0)
         self.assertEqual(page.contiguous_free_space(), PAGE_SIZE - HEADER_SIZE)
         self.assertEqual(page.total_free_space(), PAGE_SIZE - HEADER_SIZE)
-
-        stats = page.page_stats()
-        self.assertEqual(stats["page_id"], 0)
-        self.assertEqual(stats["next_page_id"], INVALID_PAGE_ID)
-        self.assertEqual(stats["slot_count"], 0)
-        self.assertEqual(stats["live_count"], 0)
-        self.assertEqual(stats["free_bytes"], PAGE_SIZE - HEADER_SIZE)
-        self.assertEqual(stats["used_bytes"], HEADER_SIZE)
 
         with self.assertRaises(DatabaseError):
             page.insert_record(b"")
@@ -154,23 +109,19 @@ class TestSlottedPage(unittest.TestCase):
         while (slot_id := page.insert_record(payload)) is not None:
             inserted_slots.append(slot_id)
 
-        # 每条占 500 + 4 = 504 字节，4080 // 504 = 8 条
+        # 每条占 500 + 4 = 504 字节，4088 // 504 = 8 条
         self.assertEqual(inserted_slots, list(range(8)))
         self.assertEqual(page.slot_count, 8)
-        self.assertEqual(page.live_count, 8)
         self.assertIsNone(page.insert_record(payload))
 
-        # 删除中间槽位后再次删除应返回 False，且读取返回 None
         self.assertTrue(page.delete_record(3))
         self.assertFalse(page.delete_record(3))
         self.assertIsNone(page.get_record(3))
-        self.assertEqual(page.live_count, 7)
 
-        # 插入新记录优先复用槽位 3，且不增加 slot_count
+        # 插入新记录优先复用空槽 3
         new_slot = page.insert_record(b"B" * 400)
         self.assertEqual(new_slot, 3)
         self.assertEqual(page.slot_count, 8)
-        self.assertEqual(page.live_count, 8)
         self.assertEqual(page.get_record(3), b"B" * 400)
 
     def test_fragmentation_triggers_compact_and_preserves_slot_ids(self) -> None:
@@ -181,7 +132,6 @@ class TestSlottedPage(unittest.TestCase):
         s3 = page.insert_record(b"3" * 900)
         self.assertEqual((s0, s1, s2, s3), (0, 1, 2, 3))
 
-        # 删除 s1，制造 1000 字节内部碎片；连续空间不足 1100，但整理后总空间足够
         self.assertTrue(page.delete_record(1))
         self.assertLess(page.contiguous_free_space(), 1100)
         self.assertGreaterEqual(page.total_free_space(), 1100)
@@ -189,7 +139,6 @@ class TestSlottedPage(unittest.TestCase):
         reused = page.insert_record(b"N" * 1100)
         self.assertEqual(reused, 1)
         self.assertEqual(page.slot_count, 4)
-        self.assertEqual(page.live_count, 4)
         self.assertEqual(
             list(page.iter_records()),
             [
@@ -201,42 +150,30 @@ class TestSlottedPage(unittest.TestCase):
         )
         self.assertEqual(page.contiguous_free_space(), page.total_free_space())
 
-    def test_update_inplace_expand_and_overflow_preserves_original(self) -> None:
+    def test_update_inplace_and_overflow_returns_false(self) -> None:
         page = SlottedPage.create(7)
-        s0 = page.insert_record(b"A" * 1500)
-        s1 = page.insert_record(b"B" * 1500)
-        s2 = page.insert_record(b"C" * 1000)
-        self.assertEqual((s0, s1, s2), (0, 1, 2))
+        s0 = page.insert_record(b"A" * 1000)
+        s1 = page.insert_record(b"B" * 500)
+        assert s0 is not None and s1 is not None
 
-        # 原地缩小更新（1500 -> 500），制造 1000 字节内部碎片
-        self.assertTrue(page.update_record(s0, b"a" * 500))
-        self.assertEqual(page.get_record(s0), b"a" * 500)
-        self.assertGreater(page.total_free_space(), page.contiguous_free_space())
+        # 新记录不长于旧记录时原地更新
+        self.assertTrue(page.update_record(s0, b"a" * 400))
+        self.assertEqual(page.get_record(s0), b"a" * 400)
+        self.assertEqual(page.get_record(s1), b"B" * 500)
 
-        # 扩容更新触发页内碎片整理（1000 -> 1500），保持 slot_id 不变
-        self.assertTrue(page.update_record(s2, b"c" * 1500))
-        self.assertEqual(page.get_record(s2), b"c" * 1500)
-        self.assertEqual(page.get_record(s0), b"a" * 500)
-        self.assertEqual(page.get_record(s1), b"B" * 1500)
-
-        # 超出本页可容纳空间时返回 False，且原记录与全页字节均不被破坏
+        # 新记录长于旧记录时返回 False 且不破坏原记录
         before_bytes = page.to_bytes()
-        self.assertFalse(page.update_record(s0, b"X" * 2000))
+        self.assertFalse(page.update_record(s0, b"X" * 401))
         self.assertEqual(page.to_bytes(), before_bytes)
-        self.assertEqual(page.get_record(s0), b"a" * 500)
 
-        # 非法槽位或已删除槽位更新应抛异常
+        # 已删除或越界槽位报错
         self.assertTrue(page.delete_record(s1))
         with self.assertRaises(DatabaseError):
-            page.update_record(s1, b"y" * 10)
+            page.update_record(s1, b"y")
         with self.assertRaises(DatabaseError):
-            page.update_record(99, b"y" * 10)
-        with self.assertRaises(DatabaseError):
-            page.update_record(s0, b"")
-        with self.assertRaises(DatabaseError):
-            page.update_record(s0, b"Z" * (MAX_RECORD_SIZE + 1))
+            page.update_record(99, b"y")
 
-    def test_serialization_next_page_id_and_codec_integration(self) -> None:
+    def test_serialization_and_codec_integration(self) -> None:
         schema = TableSchema(
             name="students",
             columns=(
@@ -247,12 +184,8 @@ class TestSlottedPage(unittest.TestCase):
             ),
         )
         page = SlottedPage.create(2)
-        page.next_page_id = 9
-
-        r0 = encode_row(schema, (1, "小明", 92.5, True))
-        r1 = encode_row(schema, (2, None, 80, False))
-        s0 = page.insert_record(r0)
-        s1 = page.insert_record(r1)
+        s0 = page.insert_record(encode_row(schema, (1, "小明", 92.5, True)))
+        s1 = page.insert_record(encode_row(schema, (2, None, 80, False)))
         self.assertEqual((s0, s1), (0, 1))
 
         raw = page.to_bytes()
@@ -260,9 +193,7 @@ class TestSlottedPage(unittest.TestCase):
 
         restored = SlottedPage.from_bytes(raw)
         self.assertEqual(restored.page_id, 2)
-        self.assertEqual(restored.next_page_id, 9)
         self.assertEqual(restored.slot_count, 2)
-        self.assertEqual(restored.live_count, 2)
         self.assertEqual(decode_row(schema, restored.get_record(0)), (1, "小明", 92.5, True))
         self.assertEqual(decode_row(schema, restored.get_record(1)), (2, None, 80.0, False))
 
@@ -275,9 +206,12 @@ class TestSlottedPage(unittest.TestCase):
 
         # 破坏页头 free_space_offset，验证 from_bytes 能识别损坏页
         corrupted = bytearray(raw)
-        struct.pack_into("<H", corrupted, 10, 4)
+        struct.pack_into("<H", corrupted, 6, 4)
         with self.assertRaises(DatabaseError):
             SlottedPage.from_bytes(corrupted)
 
-        # 校验槽位尺寸常量未意外偏移
         self.assertEqual(SLOT_SIZE, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

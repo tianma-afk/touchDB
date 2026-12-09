@@ -1,4 +1,4 @@
-"""Tests for Day 4 Part 2: UPDATE, DELETE, arithmetic, LIKE, IN, and BETWEEN."""
+"""UPDATE、DELETE 及算术、LIKE、IN、BETWEEN 表达式测试。"""
 
 import tempfile
 import unittest
@@ -44,7 +44,7 @@ class TestDMLAndExpressions(unittest.TestCase):
                     "UPDATE students SET score = score + 5 WHERE id <= 3;"
                 )
                 self.assertEqual(inc_res.affected_rows, 3)
-                self.assertIn("Updated 3 row(s)", inc_res.message)
+                self.assertIn("更新 3 行", inc_res.message)
                 self.assertEqual(
                     db.execute("SELECT id, score FROM students;").rows,
                     [(1, 85.0), (2, 95.5), (3, None), (4, 60.0)],
@@ -133,7 +133,7 @@ class TestDMLAndExpressions(unittest.TestCase):
                 # 1. 条件删除应遵守三值逻辑：Score = NULL 的行不被 Score < 90 删除
                 del_res = db.execute("DELETE FROM students WHERE score < 90;")
                 self.assertEqual(del_res.affected_rows, 2)
-                self.assertIn("Deleted 2 row(s)", del_res.message)
+                self.assertIn("删除 2 行", del_res.message)
                 self.assertEqual(
                     db.execute("SELECT Id, Name FROM Students;").rows,
                     [(2, "小红"), (3, "小李")],

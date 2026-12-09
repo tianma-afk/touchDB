@@ -1,24 +1,20 @@
-"""本地文件存储模块：4KB 槽页、磁盘管理、LRU 缓冲池、表堆、目录持久化与回滚日志。"""
+"""本地文件存储模块：4KB 槽页、轻量 LRU 页文件、表堆与目录持久化。"""
 
-from .buffer_pool import BufferPoolManager
 from .catalog_storage import CatalogStorage, TableEntry
-from .disk_manager import DiskManager
-from .journal import JOURNAL_FILE_NAME, UndoJournal, restore_from_journal
+from .page_file import PageFile
 from .row_codec import decode_row, encode_row
-from .slotted_page import SlottedPage
+from .slotted_page import MAX_RECORD_SIZE, PAGE_SIZE, SlottedPage
 from .table_heap import RID, TableHeap
 
 __all__ = [
-    "BufferPoolManager",
     "CatalogStorage",
-    "DiskManager",
-    "JOURNAL_FILE_NAME",
+    "MAX_RECORD_SIZE",
+    "PAGE_SIZE",
+    "PageFile",
     "RID",
     "SlottedPage",
     "TableEntry",
     "TableHeap",
-    "UndoJournal",
     "decode_row",
     "encode_row",
-    "restore_from_journal",
 ]

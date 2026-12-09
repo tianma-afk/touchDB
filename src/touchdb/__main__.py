@@ -1,4 +1,4 @@
-"""Command-line interface and REPL for TouchDB."""
+"""TouchDB 命令行界面与交互式终端（REPL）。"""
 
 import argparse
 from collections.abc import Sequence
@@ -42,8 +42,7 @@ def format_result(result: QueryResult) -> str:
         lines.append(_format_row(row, widths))
 
     row_count = len(result.rows)
-    unit = "row" if row_count == 1 else "rows"
-    lines.append(f"({row_count} {unit})")
+    lines.append(f"(共 {row_count} 行)")
     return "\n".join(lines)
 
 
@@ -72,7 +71,7 @@ def _execute_single(data_dir: str, sql: str) -> int:
         database = Database(data_dir)
         result = database.execute(sql)
     except DatabaseError as error:
-        print(f"Error: {error}", file=sys.stderr)
+        print(f"错误: {error}", file=sys.stderr)
         return 1
     finally:
         if database is not None:
@@ -87,7 +86,7 @@ def _run_repl(data_dir: str) -> int:
     try:
         database = Database(data_dir)
     except DatabaseError as error:
-        print(f"Error: {error}", file=sys.stderr)
+        print(f"错误: {error}", file=sys.stderr)
         return 1
 
     buffer: list[str] = []
@@ -116,7 +115,7 @@ def _run_repl(data_dir: str) -> int:
             try:
                 result = database.execute(sql)
             except DatabaseError as error:
-                print(f"Error: {error}", file=sys.stderr)
+                print(f"错误: {error}", file=sys.stderr)
             else:
                 print(format_result(result))
     finally:

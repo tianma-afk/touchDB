@@ -35,7 +35,7 @@ def bind_select(
     scope = _bind_from(statement, lookup_schema)
 
     if not statement.expressions:
-        raise DatabaseError("SELECT must list at least one column")
+        raise DatabaseError("SELECT 必须至少指定一个输出列")
     items: list[SelectItem] = []
     for node in statement.expressions:
         items.extend(_bind_item(node, scope))
@@ -44,7 +44,7 @@ def bind_select(
     where = None
     if where_clause is not None:
         if not isinstance(where_clause, exp.Where) or where_clause.this is None:
-            raise DatabaseError(f"Invalid WHERE clause: {where_clause}")
+            raise DatabaseError(f"无效的 WHERE 子句: {where_clause}")
         check_arguments(where_clause, {"this"})
         _validate_columns(where_clause.this, scope)
         where = where_clause.this
@@ -56,12 +56,12 @@ def _bind_from(statement: exp.Select, lookup_schema: Callable[[str], TableSchema
     """解析 FROM 中的单张表及可选别名，构造 Scope。"""
     from_clause = statement.args.get("from_")
     if not isinstance(from_clause, exp.From):
-        raise DatabaseError("SELECT must have a FROM clause")
+        raise DatabaseError("SELECT 语句必须包含 FROM 子句")
     check_arguments(from_clause, {"this"})
 
     table = from_clause.this
     if not isinstance(table, exp.Table) or not table.name:
-        raise DatabaseError("FROM only supports a single valid table")
+        raise DatabaseError("FROM 子句当前仅支持单张有效表")
     check_arguments(table, {"this", "alias"})
 
     alias_node = table.args.get("alias")
@@ -69,7 +69,7 @@ def _bind_from(statement: exp.Select, lookup_schema: Callable[[str], TableSchema
     if alias_node is not None:
         check_arguments(alias_node, {"this"})
         if not alias_node.name:
-            raise DatabaseError(f"Invalid table alias: {alias_node}")
+            raise DatabaseError(f"无效的表别名: {alias_node}")
         alias = alias_node.name
 
     return Scope.of_table(lookup_schema(table.name), alias)
@@ -104,11 +104,11 @@ def _bind_item(node: exp.Expression, scope: Scope) -> list[SelectItem]:
         alias_node = node.args.get("alias")
         target = node.this
         if not isinstance(alias_node, exp.Identifier) or not alias_node.name:
-            raise DatabaseError(f"Invalid column alias: {node}")
+            raise DatabaseError(f"无效的列别名: {node}")
         if target is None or isinstance(target, (exp.Star, exp.Alias)) or (
             isinstance(target, exp.Column) and isinstance(target.this, exp.Star)
         ):
-            raise DatabaseError(f"Cannot alias this expression: {node}")
+            raise DatabaseError(f"无法为该表达式设置别名: {node}")
         _validate_columns(target, scope)
         return [SelectItem(expression=target, name=alias_node.name)]
 
@@ -124,5 +124,5 @@ def _validate_columns(expression: exp.Expression, scope: Scope) -> None:
     for col_node in expression.find_all(exp.Column):
         check_arguments(col_node, {"this", "table"})
         if not isinstance(col_node.this, exp.Identifier):
-            raise DatabaseError(f"Unsupported column expression: {col_node}")
+            raise DatabaseError(f"不支持的列表达式: {col_node}")
         scope.resolve_column(col_node.table, col_node.name)

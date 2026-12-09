@@ -97,15 +97,15 @@ class TestSelectWithAlias(unittest.TestCase):
             "SELECT students.* FROM students s;",
         ]:
             with self.subTest(sql=sql):
-                self.assert_select_fails(sql, "Unknown table 'students'")
+                self.assert_select_fails(sql, "未知表名 'students'")
 
     def test_unknown_table_and_column_messages(self) -> None:
         for sql, message in [
-            ("SELECT other.id FROM students s;", "Unknown table 'other'"),
-            ("SELECT other.* FROM students s;", "Unknown table 'other'"),
-            ("SELECT missing FROM students s;", "Unknown column 'missing'"),
-            ("SELECT s.missing FROM students s;", "Unknown column 's.missing'"),
-            ("SELECT s.id FROM students s WHERE gone = 1;", "Unknown column 'gone'"),
+            ("SELECT other.id FROM students s;", "未知表名 'other'"),
+            ("SELECT other.* FROM students s;", "未知表名 'other'"),
+            ("SELECT missing FROM students s;", "未知列名 'missing'"),
+            ("SELECT s.missing FROM students s;", "未知列名 's.missing'"),
+            ("SELECT s.id FROM students s WHERE gone = 1;", "未知列名 'gone'"),
         ]:
             with self.subTest(sql=sql):
                 self.assert_select_fails(sql, message)
@@ -113,8 +113,8 @@ class TestSelectWithAlias(unittest.TestCase):
     def test_bad_references_are_reported_even_when_the_table_is_empty(self) -> None:
         self.database.execute("CREATE TABLE empty_table (value INTEGER);")
         for sql, message in [
-            ("SELECT e.missing FROM empty_table e;", "Unknown column"),
-            ("SELECT x.value FROM empty_table e;", "Unknown table"),
+            ("SELECT e.missing FROM empty_table e;", "未知列名"),
+            ("SELECT x.value FROM empty_table e;", "未知表名"),
             ("SELECT ABS(e.value) FROM empty_table e;", "ABS"),
         ]:
             with self.subTest(sql=sql):
@@ -145,7 +145,7 @@ class TestSelectWithAlias(unittest.TestCase):
             "SELECT s.id FROM students s, students t;",
         ]:
             with self.subTest(sql=sql):
-                self.assert_select_fails(sql, "Unsupported SQL option")
+                self.assert_select_fails(sql, "不支持的 SQL 子句或选项")
 
     def test_plan_is_scan_then_filter_then_project(self) -> None:
         statement = parse_sql("SELECT s.name FROM students s WHERE s.age > 18;")
@@ -179,7 +179,7 @@ class TestBindSelect(unittest.TestCase):
 
     def lookup_schema(self, table_name: str) -> TableSchema:
         if table_name.lower() != "students":
-            raise DatabaseError(f"Table '{table_name}' does not exist")
+            raise DatabaseError(f"表 '{table_name}' 不存在")
         return self.schema
 
     def bind(self, sql: str) -> BoundSelect:
@@ -205,16 +205,16 @@ class TestBindSelect(unittest.TestCase):
         self.assertEqual([item.name for item in bound.items], list(STUDENT_COLUMNS))
 
     def test_lookup_errors_are_passed_through(self) -> None:
-        with self.assertRaisesRegex(DatabaseError, "Table 'ghost' does not exist"):
+        with self.assertRaisesRegex(DatabaseError, "表 'ghost' 不存在"):
             self.bind("SELECT * FROM ghost;")
 
     def test_unresolvable_columns_are_rejected_by_the_binder_itself(self) -> None:
         for sql, message in [
-            ("SELECT missing + 1 FROM students;", "Unknown column 'missing'"),
-            ("SELECT missing AS who FROM students;", "Unknown column 'missing'"),
-            ("SELECT id FROM students WHERE gone > 1;", "Unknown column 'gone'"),
-            ("SELECT id FROM students s WHERE students.id = 1;", "Unknown table"),
-            ("SELECT main.students.id + 1 FROM students;", "Unsupported SQL option"),
+            ("SELECT missing + 1 FROM students;", "未知列名 'missing'"),
+            ("SELECT missing AS who FROM students;", "未知列名 'missing'"),
+            ("SELECT id FROM students WHERE gone > 1;", "未知列名 'gone'"),
+            ("SELECT id FROM students s WHERE students.id = 1;", "未知表名"),
+            ("SELECT main.students.id + 1 FROM students;", "不支持的 SQL 子句或选项"),
         ]:
             with self.subTest(sql=sql):
                 with self.assertRaisesRegex(DatabaseError, message):

@@ -1,4 +1,4 @@
-"""Tests for Day 4 Part 1: DDL extensions, introspection, and alias/expression projection."""
+"""DDL 扩展、元数据自省及别名/表达式投影测试。"""
 
 from contextlib import redirect_stderr, redirect_stdout
 import io
