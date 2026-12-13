@@ -52,6 +52,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         description="TouchDB 交互式命令行工具",
     )
     parser.add_argument(
+        "-d",
         "--data-dir",
         default="data",
         help="数据文件目录（默认: data）",
@@ -83,6 +84,7 @@ def _execute_single(data_dir: str, sql: str) -> int:
 
 def _run_repl(data_dir: str) -> int:
     """启动交互式 REPL 循环，支持多行 SQL、.quit/.exit 与异常恢复。"""
+    # REPL: Read-Eval-Print Loop
     try:
         database = Database(data_dir)
     except DatabaseError as error:

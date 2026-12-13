@@ -157,6 +157,8 @@ def bind_where(statement: exp.Expression, schema: TableSchema) -> exp.Expression
 
 def bind_create_table(statement: exp.Create) -> tuple[TableSchema, bool]:
     """绑定 CREATE TABLE 语句，返回表结构与 IF NOT EXISTS 标志"""
+    # CREATE OR REPLACE TABLE t (id INT) 多出"replace"   不支持
+    # CREATE TABLE IF NOT EXISTS t (id INT)              支持
     check_arguments(statement, {"this", "kind", "exists"})
     if statement.args.get("kind") != "TABLE":
         raise DatabaseError("仅支持 CREATE TABLE 语句")
@@ -168,18 +170,18 @@ def bind_create_table(statement: exp.Create) -> tuple[TableSchema, bool]:
     table_name = extract_table_name(statement)
 
     columns: list[Column] = []
-    for col_def in schema_node.expressions:
-        if not isinstance(col_def, exp.ColumnDef):
+    for col_definition in schema_node.expressions:
+        if not isinstance(col_definition, exp.ColumnDef):
             raise DatabaseError("不支持的表定义元素")
-        check_arguments(col_def, {"this", "kind", "constraints"})
+        check_arguments(col_definition, {"this", "kind", "constraints"})
 
-        name = col_def.name
-        kind = col_def.args.get("kind")
+        name = col_definition.name
+        kind = col_definition.args.get("kind")
         if not isinstance(kind, exp.DataType) or kind.this not in TYPE_MAP:
             raise DatabaseError(f"列 '{name}' 的数据类型不受支持: {kind}")
 
         nullable = True
-        for constraint in col_def.args.get("constraints") or []:
+        for constraint in col_definition.args.get("constraints") or []:
             if isinstance(constraint.kind, exp.NotNullColumnConstraint):
                 nullable = False
             else:

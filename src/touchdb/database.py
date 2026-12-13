@@ -65,9 +65,9 @@ class Database:
     def _execute_create(self, statement: exp.Create) -> QueryResult:
         schema, if_not_exists = bind_create_table(statement)
         if if_not_exists and self.storage.has_table(schema.name):
-            existing = self.storage.get_table(schema.name)
+            existing_table = self.storage.get_table(schema.name)
             return QueryResult(
-                message=f"表 '{existing.schema.name}' 已存在，已跳过。"
+                message=f"表 '{existing_table.schema.name}' 已存在，已跳过。"
             )
         self.storage.create_table(schema)
         return QueryResult(message=f"已创建表 '{schema.name}'。")
